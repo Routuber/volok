@@ -1,0 +1,27 @@
+[package]
+name = "volok-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Volok FEC/PEP/Wire-Framing/UDP-Gaming tunnel client daemon for Linux and OpenWrt routers by Routuber.org"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+toml.workspace = true
+vlk-buf = { path = "../../crates/vlk-buf" }
+vlk-wire = { path = "../../crates/vlk-wire" }
+vlk-crypto = { path = "../../crates/vlk-crypto" }
+vlk-fec = { path = "../../crates/vlk-fec" }
+vlk-multipath = { path = "../../crates/vlk-multipath" }
+vlk-transport = { path = "../../crates/vlk-transport" }
+vlk-pep = { path = "../../crates/vlk-pep" }
+vlk-io-linux = { path = "../../crates/vlk-io-linux" }

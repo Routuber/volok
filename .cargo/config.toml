@@ -1,0 +1,6 @@
+[alias]
+lint = "clippy --workspace --all-targets -- -D warnings"
+fmt-check = "fmt --all -- --check"
+test-rel = "test --workspace --release"
+soak = "run --release -p volok-soak-runner -- --all"
+build-openwrt = "build --profile openwrt --bins"

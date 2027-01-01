@@ -1,0 +1,25 @@
+[package]
+name = "vlk-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Wire framing, RFC 9001 encrypted QUIC v1 Initial, WebRTC STUN/DTLS & TLV CPS wire-framing framing, TCP-443 TLS fallback, and Zero-Wait UDP gaming frames for Volok"
+
+[lints]
+workspace = true
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+blake2.workspace = true
+hkdf.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

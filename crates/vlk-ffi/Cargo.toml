@@ -1,0 +1,23 @@
+[package]
+name = "vlk-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Embeddable C-ABI / JNI library interface for Volok (Android VpnService, iOS NetworkExtension, and embedded router integration)"
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+vlk-buf = { path = "../vlk-buf" }
+vlk-wire = { path = "../vlk-wire" }
+vlk-crypto = { path = "../vlk-crypto" }
+vlk-fec = { path = "../vlk-fec" }
+vlk-transport = { path = "../vlk-transport" }
+vlk-pep = { path = "../vlk-pep" }

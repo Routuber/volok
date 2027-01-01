@@ -1,0 +1,24 @@
+[package]
+name = "vlk-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "1-RTT Noise_IK mutual auth, exact X25519 key derivation, AES-128-ECB ShortHeader protection, anti-mod16 sizing, and stateless BLAKE2s cookie DoS guard for Volok"
+
+[lints]
+workspace = true
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+blake2.workspace = true
+chacha20poly1305.workspace = true
+curve25519-dalek.workspace = true
+hkdf.workspace = true
+rand.workspace = true
+sha2.workspace = true
+snow.workspace = true
+thiserror.workspace = true
+vlk-wire = { path = "../vlk-wire" }

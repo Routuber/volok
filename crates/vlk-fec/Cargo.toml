@@ -1,0 +1,22 @@
+[package]
+name = "vlk-fec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Hybrid SIMD Reed-Solomon + fast XOR FEC, Parity-ARQ, and 0.00ms Zero-Wait GamingFastLane for Volok"
+
+[lints]
+workspace = true
+
+[dependencies]
+reed-solomon-simd.workspace = true
+thiserror.workspace = true
+vlk-buf = { path = "../vlk-buf" }
+vlk-wire = { path = "../vlk-wire" }
+
+[dev-dependencies]
+proptest.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true

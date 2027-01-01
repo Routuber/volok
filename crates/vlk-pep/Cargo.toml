@@ -1,0 +1,21 @@
+[package]
+name = "vlk-pep"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dual-Stack (IPv4+IPv6) Userspace Split-TCP (smoltcp) PEP with Zero-Window memory backpressure for Volok"
+
+[lints]
+workspace = true
+
+[dependencies]
+smoltcp.workspace = true
+thiserror.workspace = true
+vlk-buf = { path = "../vlk-buf" }
+vlk-transport = { path = "../vlk-transport" }
+
+[dev-dependencies]
+proptest.workspace = true
+vlk-crypto = { path = "../vlk-crypto" }

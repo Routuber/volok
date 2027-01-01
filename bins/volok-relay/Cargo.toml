@@ -1,0 +1,21 @@
+[package]
+name = "volok-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vlk-wire = { path = "../../crates/vlk-wire" }
+vlk-crypto = { path = "../../crates/vlk-crypto" }
+vlk-io-linux = { path = "../../crates/vlk-io-linux" }
+clap.workspace = true
+serde.workspace = true
+toml.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

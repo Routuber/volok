@@ -1,0 +1,33 @@
+name: Volok CI & 20-Gate Network Stress Lab
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  lint-test-soak:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+      - name: Strict Workspace Linter (clippy::all + clippy::pedantic)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Strict Rustdoc Build (-D warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
+      - name: Release Unit, Proptest & Fuzz Suite (33 tests)
+        env:
+          RUSTFLAGS: "-C target-cpu=native"
+        run: cargo test --workspace --release
+      - name: 20-Gate Cascade, Wire-Framing, UDP Gaming & Mobile Soak Suite
+        env:
+          RUSTFLAGS: "-C target-cpu=native"
+        run: cargo run --release -p volok-soak-runner -- --all --json-out volok_soak_report.json
+      - name: OpenWrt Compact Router Build Verification
+        run: cargo build --profile openwrt --bins

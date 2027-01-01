@@ -1,0 +1,17 @@
+[package]
+name = "vlk-buf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Zero-alloc cache-aligned 2048B packet arena with per-session memory quotas for Volok"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

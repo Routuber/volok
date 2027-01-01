@@ -1,0 +1,22 @@
+[package]
+name = "vlk-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Sans-IO session multiplexer, Zero-Wait UDP Gaming priority fast-lane, and FEC-aware BBR pacer for Volok"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+vlk-buf = { path = "../vlk-buf" }
+vlk-wire = { path = "../vlk-wire" }
+vlk-crypto = { path = "../vlk-crypto" }
+vlk-fec = { path = "../vlk-fec" }
+vlk-multipath = { path = "../vlk-multipath" }
+
+[dev-dependencies]
+proptest.workspace = true

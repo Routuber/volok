@@ -1,0 +1,19 @@
+[Unit]
+Description=Volok Multi-Tenant Adaptive FEC + Split-TCP Server (Routuber.org)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/volok-server run --config /etc/volok/server.toml
+Restart=always
+RestartSec=2
+LimitNOFILE=262144
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/run
+
+[Install]
+WantedBy=multi-user.target

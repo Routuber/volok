@@ -1,0 +1,18 @@
+[package]
+name = "vlk-multipath"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Asymmetric N+1 ECMP path scheduler, 16KB/25-pkt stateful middlebox port-range hopper, and jittered middlebox sizing detector for Volok"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+vlk-wire = { path = "../vlk-wire" }
+
+[dev-dependencies]
+proptest.workspace = true

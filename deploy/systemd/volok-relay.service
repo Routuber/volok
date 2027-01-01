@@ -1,0 +1,14 @@
+[Unit]
+Description=Volok (Волок v0.4) Zero-Knowledge Multi-Relay Cascade Node — Routuber.org
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/volok-relay run --config /etc/volok/relay.toml
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

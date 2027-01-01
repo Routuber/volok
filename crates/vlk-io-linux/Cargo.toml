@@ -1,0 +1,18 @@
+[package]
+name = "vlk-io-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Linux recvmmsg/sendmmsg batch UDP I/O, TUN interface, dual-stack multi-tenant isolator, TunnelVision guard, and OpenMetrics"
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+vlk-wire = { path = "../vlk-wire" }
+vlk-transport = { path = "../vlk-transport" }

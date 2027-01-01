@@ -1,0 +1,105 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vlk-buf",
+    "crates/vlk-wire",
+    "crates/vlk-crypto",
+    "crates/vlk-fec",
+    "crates/vlk-multipath",
+    "crates/vlk-transport",
+    "crates/vlk-pep",
+    "crates/vlk-io-linux",
+    "crates/vlk-sim",
+    "crates/vlk-ffi",
+    "bins/volok-server",
+    "bins/volok-client",
+    "bins/volok-relay",
+    "benches-and-tests/soak-runner",
+]
+
+[workspace.package]
+version = "0.4.0"
+edition = "2021"
+license = "Apache-2.0"
+homepage = "https://routuber.org"
+repository = "https://github.com/Routuber/volok"
+
+[workspace.lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+unreachable_pub = "warn"
+unused_qualifications = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+mem_forget = "deny"
+large_stack_arrays = "deny"
+exit = "deny"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_lossless = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+too_many_arguments = "allow"
+struct_excessive_bools = "allow"
+many_single_char_names = "allow"
+items_after_statements = "allow"
+unreadable_literal = "allow"
+doc_markdown = "allow"
+wildcard_imports = "allow"
+needless_pass_by_value = "allow"
+return_self_not_must_use = "allow"
+
+[workspace.dependencies]
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+snow = "0.9"
+aes = "0.8"
+chacha20poly1305 = "0.10"
+aes-gcm = "0.10"
+blake2 = "0.10"
+curve25519-dalek = "4.1"
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+rand_chacha = "0.3"
+reed-solomon-simd = "3.0"
+smoltcp = { version = "0.12", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal", "io-util"] }
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+libc = "0.2"
+proptest = "1.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.openwrt]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
