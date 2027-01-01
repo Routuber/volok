@@ -1,7 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-//! Linux I/O runtime & security hardening layer for **Волок (`volok`)** ([Routuber.org](https://routuber.org)):
-//! - Zero-overhead `recvmmsg` / `sendmmsg` batch UDP sockets (`up to 64 datagrams / syscall`)
+//! Linux I/O runtime & security hardening layer for **Волок (`volok v0.5.1`)** ([Routuber.org](https://routuber.org)):
+//! - Zero-overhead `recvmmsg` / `sendmmsg` batch UDP sockets (`up to 64 datagrams / syscall`, including zero-alloc `recv_batch_in_place`)
 //! - Linux `/dev/net/tun` (`IFF_TUN | IFF_NO_PI`) adapter
 //! - Dual-Stack (`IPv4 + IPv6`) Multi-tenant L3 isolator (`CVE-2021-3773` cross-client hijack &
 //!   `CVE-2019-14899` packet-size side-channel defense)
@@ -324,6 +324,12 @@ impl TunnelVisionGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
+thread_local! {
+    static RX_ARENA: std::cell::RefCell<Vec<[u8; MAX_WIRE_DGRAM]>> =
+        std::cell::RefCell::new(vec![[0u8; MAX_WIRE_DGRAM]; MAX_UDP_BATCH]);
+}
+
 /// High-throughput non-blocking Linux UDP socket supporting `recvmmsg` and `sendmmsg` batching.
 pub struct BatchUdpSocket {
     inner: UdpSocket,
@@ -508,23 +514,38 @@ impl BatchUdpSocket {
         Ok(total_sent)
     }
 
+    /// Receives up to `max_pkts` (`<= MAX_UDP_BATCH`) datagrams in a single `recvmmsg` syscall on Linux,
+    /// invoking `on_pkt(src_addr, &mut datagram_slice)` directly on the per-thread `RX_ARENA` buffers
+    /// without allocating a `Vec<u8>` per packet.
+    #[cfg(target_os = "linux")]
+    pub fn recv_batch_in_place<F>(&self, max_pkts: usize, mut on_pkt: F) -> io::Result<usize>
+    where
+        F: FnMut(SocketAddr, &mut [u8]),
+    {
+        let count = max_pkts.clamp(1, MAX_UDP_BATCH);
+        RX_ARENA.with_borrow_mut(|bufs| self.recv_into_in_place(&mut bufs[..count], &mut on_pkt))
+    }
+
     /// Receives up to `max_pkts` (`<= MAX_UDP_BATCH`) datagrams in a single `recvmmsg` syscall on Linux.
     /// Reuses a per-thread receive arena so non-blocking polls (`EAGAIN`/`WouldBlock`) perform zero heap allocations.
     #[cfg(target_os = "linux")]
     pub fn recv_batch(&self, max_pkts: usize) -> io::Result<Vec<(SocketAddr, Vec<u8>)>> {
-        let count = max_pkts.clamp(1, MAX_UDP_BATCH);
-        thread_local! {
-            static RX_ARENA: std::cell::RefCell<Vec<[u8; MAX_WIRE_DGRAM]>> =
-                std::cell::RefCell::new(vec![[0u8; MAX_WIRE_DGRAM]; MAX_UDP_BATCH]);
-        }
-        RX_ARENA.with_borrow_mut(|bufs| self.recv_into(&mut bufs[..count]))
+        let mut out = Vec::new();
+        self.recv_batch_in_place(max_pkts, |src, slice| {
+            out.push((src, slice.to_vec()));
+        })?;
+        Ok(out)
     }
 
     #[cfg(target_os = "linux")]
-    fn recv_into(
+    fn recv_into_in_place<F>(
         &self,
         bufs: &mut [[u8; MAX_WIRE_DGRAM]],
-    ) -> io::Result<Vec<(SocketAddr, Vec<u8>)>> {
+        on_pkt: &mut F,
+    ) -> io::Result<usize>
+    where
+        F: FnMut(SocketAddr, &mut [u8]),
+    {
         let count = bufs.len();
         let fd = self.inner.as_raw_fd();
         // SAFETY: POD C structs zero-initialized before populating valid pointers for `0..count`.
@@ -557,20 +578,21 @@ impl BatchUdpSocket {
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::WouldBlock {
-                return Ok(Vec::new());
+                return Ok(0);
             }
             return Err(err);
         }
 
         let got = rc as usize;
-        let mut out = Vec::with_capacity(got);
+        let mut delivered = 0usize;
         for i in 0..got {
             let len = (hdrs[i].msg_len as usize).min(MAX_WIRE_DGRAM);
             if let Some(src) = storage_to_socket_addr(&addrs[i]) {
-                out.push((src, bufs[i][..len].to_vec()));
+                on_pkt(src, &mut bufs[i][..len]);
+                delivered += 1;
             }
         }
-        Ok(out)
+        Ok(delivered)
     }
 }
 
@@ -909,7 +931,7 @@ pub async fn serve_metrics_http(
 /// Configuration for a Zero-Knowledge Intermediate Cascade Relay (`volok-relay`).
 /// Holds **zero** session/exit private keys: forwards end-to-end encrypted `Noise_IK` + `ShortHeader`
 /// packets across 1-hop or multi-hop chains (`Client -> Relay_1 -> Relay_2 -> Final Exit`),
-/// enforcing optional `RelayEnvelope` MAC verification (`0` upstream packets leaked on unauthorized probes),
+/// enforcing optional `RelayEnvelope v2` `AES-128-GMAC-64` verification (`0` upstream packets leaked on unauthorized probes),
 /// autonomous upstream `16 KB / 24-pkt` Make-Before-Break port hopping, and zero-drop multi-upstream failover!
 #[derive(Debug, Clone)]
 pub struct CascadeRelayConfig {
@@ -965,7 +987,7 @@ pub struct LiveCascadeRelay {
     flows: HashMap<SocketAddr, LiveUpstreamFlow>,
     limiter: HandshakeRateLimiter,
     rr_next_hop: usize,
-    nonce_counter: u32,
+    tx_scratch: Vec<u8>,
     pub forwarded_uplink_packets: u64,
     pub forwarded_downlink_packets: u64,
     pub blocked_unauthorized_probes: u64,
@@ -978,11 +1000,11 @@ impl LiveCascadeRelay {
         let downstream_auth = cfg
             .downstream_relay_token
             .as_ref()
-            .map(vlk_wire::RelayAuthenticator::new);
+            .map(vlk_wire::RelayAuthenticator::new_relay_side);
         let upstream_auth = cfg
             .upstream_relay_token
             .as_ref()
-            .map(vlk_wire::RelayAuthenticator::new);
+            .map(vlk_wire::RelayAuthenticator::new_client_side);
         Self {
             cfg,
             downstream_auth,
@@ -990,7 +1012,7 @@ impl LiveCascadeRelay {
             flows: HashMap::with_capacity(256),
             limiter: HandshakeRateLimiter::new(120.0, 250.0),
             rr_next_hop: 0,
-            nonce_counter: 0x2027_0400,
+            tx_scratch: Vec::with_capacity(MAX_WIRE_DGRAM),
             forwarded_uplink_packets: 0,
             forwarded_downlink_packets: 0,
             blocked_unauthorized_probes: 0,
@@ -1029,9 +1051,9 @@ impl LiveCascadeRelay {
     }
 
     /// Processes an inbound datagram from `client_addr` on `downstream_sock_idx`:
-    /// 1) Verifies optional `downstream_relay_token` (dropping unauthorized probes with `0` upstream leakage!),
+    /// 1) Verifies optional `downstream_relay_token` (`Uplink` direction + per-context anti-replay, `0` upstream leakage on unauthorized probes),
     /// 2) Allocates or rotates the flow's dedicated upstream UDP socket (Make-Before-Break port hopping + multi-hop failover),
-    /// 3) Wraps optional `upstream_relay_token` (for multi-relay chains `Relay_1 -> Relay_2`) and dispatches upstream.
+    /// 3) Wraps optional `upstream_relay_token` (`Uplink` CSPRNG context subkey) into `tx_scratch` with zero heap allocations and dispatches upstream.
     pub fn handle_client_datagram(
         &mut self,
         now_us: u64,
@@ -1087,12 +1109,14 @@ impl LiveCascadeRelay {
             );
         }
 
-        self.nonce_counter = self.nonce_counter.wrapping_add(1);
-        let nonce = self.nonce_counter;
-        let mut upstream_buf = Vec::new();
         let out_slice: &[u8] = if let Some(ref u_auth) = self.upstream_auth {
-            u_auth.wrap(nonce, inner_payload, &mut upstream_buf);
-            upstream_buf.as_slice()
+            if u_auth
+                .try_wrap(inner_payload, &mut self.tx_scratch)
+                .is_err()
+            {
+                return Ok(false);
+            }
+            self.tx_scratch.as_slice()
         } else {
             inner_payload
         };
@@ -1168,15 +1192,19 @@ impl LiveCascadeRelay {
         Ok(true)
     }
 
-    /// Polls both active and gracefully-retiring upstream sockets across all tracked flows,
-    /// unwrapping optional `upstream_relay_token` and re-wrapping optional `downstream_relay_token`
+    /// Polls both active and gracefully-retiring upstream sockets across all tracked flows via `recv_batch_in_place`,
+    /// unwrapping optional `upstream_relay_token` (`Downlink`) and fail-closed wrapping optional `downstream_relay_token` (`Downlink`)
     /// for return delivery `(downstream_sock_idx, client_addr, bytes)`.
     pub fn poll_downlink_batches(&mut self, now_us: u64) -> Vec<(usize, SocketAddr, Vec<u8>)> {
         let idle_lim = self.cfg.flow_idle_timeout_us;
         self.flows
             .retain(|_, f| now_us.saturating_sub(f.last_seen_us) < idle_lim);
 
+        let u_auth_ref = self.upstream_auth.as_ref();
+        let d_auth_ref = self.downstream_auth.as_ref();
+        let mut forwarded_down = 0u64;
         let mut replies = Vec::new();
+
         for flow in self.flows.values_mut() {
             if flow
                 .retiring_sock
@@ -1186,50 +1214,54 @@ impl LiveCascadeRelay {
                 flow.retiring_sock = None;
             }
 
-            let mut raw_in = Vec::new();
-            if let Ok(b) = flow.active_sock.recv_batch(32) {
-                raw_in.extend(b);
-            }
-            if let Some((ref ret_s, _)) = flow.retiring_sock {
-                if let Ok(b) = ret_s.recv_batch(16) {
-                    raw_in.extend(b);
-                }
-            }
+            let mut saw_upstream_rx = false;
+            let ds_idx = flow.downstream_sock_idx;
+            let cli_addr = flow.client_addr;
 
-            if !raw_in.is_empty() {
-                flow.last_upstream_rx_us = now_us;
-                flow.last_seen_us = now_us;
-                flow.tx_since_last_upstream_rx = 0;
-            }
-
-            for (_, up_pkt) in raw_in {
-                let inner: &[u8] = if let Some(ref u_auth) = self.upstream_auth {
-                    let Ok(unwrapped) = u_auth.unwrap(&up_pkt) else {
-                        continue;
+            let mut process_up_pkt = |up_pkt: &mut [u8]| {
+                saw_upstream_rx = true;
+                let inner: &[u8] = if let Some(u_auth) = u_auth_ref {
+                    let Ok(unwrapped) = u_auth.unwrap(up_pkt) else {
+                        return;
                     };
                     unwrapped
                 } else {
-                    up_pkt.as_slice()
+                    up_pkt
                 };
 
-                let out_pkt = if let Some(ref d_auth) = self.downstream_auth {
-                    self.nonce_counter = self.nonce_counter.wrapping_add(1);
+                let out_pkt = if let Some(d_auth) = d_auth_ref {
                     let mut w = Vec::with_capacity(inner.len() + vlk_wire::RELAY_ENVELOPE_OVERHEAD);
-                    d_auth.wrap(self.nonce_counter, inner, &mut w);
+                    if d_auth.try_wrap(inner, &mut w).is_err() {
+                        return;
+                    }
                     w
                 } else {
                     inner.to_vec()
                 };
 
-                self.forwarded_downlink_packets += 1;
-                replies.push((flow.downstream_sock_idx, flow.client_addr, out_pkt));
+                forwarded_down += 1;
+                replies.push((ds_idx, cli_addr, out_pkt));
+            };
+
+            let _ = flow
+                .active_sock
+                .recv_batch_in_place(32, |_, pkt| process_up_pkt(pkt));
+            if let Some((ref ret_s, _)) = flow.retiring_sock {
+                let _ = ret_s.recv_batch_in_place(16, |_, pkt| process_up_pkt(pkt));
+            }
+
+            if saw_upstream_rx {
+                flow.last_upstream_rx_us = now_us;
+                flow.last_seen_us = now_us;
+                flow.tx_since_last_upstream_rx = 0;
             }
         }
+        self.forwarded_downlink_packets += forwarded_down;
         replies
     }
 }
 
-/// Native Linux / OpenWrt Kernel TCP Transparent Listener (`TPROXY` / `REDIRECT` mode for `Volok v0.5`).
+/// Native Linux / OpenWrt Kernel TCP Transparent Listener (`TPROXY` / `REDIRECT` mode for `Volok v0.5.1`).
 /// Terminates LAN TCP connections directly in the Linux kernel TCP stack (`IP_TRANSPARENT` / `SO_ORIGINAL_DST`)
 /// and streams payload bytes straight into multiplexed `TransportSession` streams without virtual L3 packetization.
 pub struct KernelTcpProxy {
@@ -1370,7 +1402,7 @@ impl KernelTcpProxy {
         tproxy_table: u32,
     ) -> String {
         format!(
-            "# OpenWrt fw4 / Linux nftables Kernel TCP TPROXY configuration for Volok v0.5 (Routuber.org)\n             ip rule add fwmark 0x{tproxy_fwmark:x} lookup {tproxy_table} priority 95\n             ip route replace local 0.0.0.0/0 dev lo table {tproxy_table}\n             nft add table inet volok_tproxy\n             nft 'add chain inet volok_tproxy prerouting {{ type filter hook prerouting priority mangle; policy accept; }}'\n             nft 'add rule inet volok_tproxy prerouting iifname \"{lan_if}\" ip daddr {{ 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }} return'\n             nft 'add rule inet volok_tproxy prerouting iifname \"{lan_if}\" meta l4proto tcp tproxy to :{listen_port} meta mark set 0x{tproxy_fwmark:x} accept'"
+            "# OpenWrt fw4 / Linux nftables Kernel TCP TPROXY configuration for Volok v0.5.1 (Routuber.org)\n             ip rule add fwmark 0x{tproxy_fwmark:x} lookup {tproxy_table} priority 95\n             ip route replace local 0.0.0.0/0 dev lo table {tproxy_table}\n             nft add table inet volok_tproxy\n             nft 'add chain inet volok_tproxy prerouting {{ type filter hook prerouting priority mangle; policy accept; }}'\n             nft 'add rule inet volok_tproxy prerouting iifname \"{lan_if}\" ip daddr {{ 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }} return'\n             nft 'add rule inet volok_tproxy prerouting iifname \"{lan_if}\" meta l4proto tcp tproxy to :{listen_port} meta mark set 0x{tproxy_fwmark:x} accept'"
         )
     }
 }
@@ -1448,6 +1480,7 @@ mod tests {
         });
 
         let cli_addr: SocketAddr = "198.51.100.77:54321".parse().unwrap();
+        let client_auth = vlk_wire::RelayAuthenticator::new_client_side(&tok_hop1);
 
         // 1. Unauthorized scanner probe -> blocked silently with 0 packets leaked to relay2/exit!
         let accepted = relay1
@@ -1457,26 +1490,30 @@ mod tests {
         assert_eq!(relay1.blocked_unauthorized_probes, 1);
         assert_eq!(r2_sock.recv_batch(8).unwrap().len(), 0);
 
-        // 2. Send 6 valid packets while primary next_hop is dead -> triggers zero-drop failover to r2_addr on 7th!
+        // 2. Send 6 valid directional packets while primary next_hop is dead -> triggers zero-drop failover to r2_addr!
         let secret_e2e_payload = [0x5Au8; 64];
         let mut wrapped = Vec::new();
-        vlk_wire::wrap_relay_envelope(&tok_hop1, 1, &secret_e2e_payload, &mut wrapped);
         for i in 0..6u64 {
-            relay1
-                .handle_client_datagram(20_000 + i * 5_000, 0, cli_addr, &wrapped)
+            client_auth
+                .try_wrap(&secret_e2e_payload, &mut wrapped)
                 .unwrap();
+            assert!(relay1
+                .handle_client_datagram(20_000 + i * 5_000, 0, cli_addr, &wrapped)
+                .unwrap());
         }
+        // Replay of the exact last packet must be rejected by per-context anti-replay!
+        assert!(!relay1
+            .handle_client_datagram(55_000, 0, cli_addr, &wrapped)
+            .unwrap());
+
         // Trigger silence failover at t = 200_000 us
         for i in 0..6u64 {
-            vlk_wire::wrap_relay_envelope(
-                &tok_hop1,
-                10 + i as u32,
-                &secret_e2e_payload,
-                &mut wrapped,
-            );
-            relay1
-                .handle_client_datagram(200_000 + i * 1_000, 0, cli_addr, &wrapped)
+            client_auth
+                .try_wrap(&secret_e2e_payload, &mut wrapped)
                 .unwrap();
+            assert!(relay1
+                .handle_client_datagram(200_000 + i * 1_000, 0, cli_addr, &wrapped)
+                .unwrap());
         }
         assert_eq!(relay1.upstream_next_hop_failovers, 1);
 
@@ -1503,7 +1540,11 @@ mod tests {
         }
         let to_client = relay1.poll_downlink_batches(225_000);
         assert_ne!(to_client.len(), 0);
-        let unwrapped_down = vlk_wire::unwrap_relay_envelope(&tok_hop1, &to_client[0].2).unwrap();
+        // Reflecting a Downlink envelope back onto Relay 1's Uplink port must be rejected!
+        assert!(!relay1
+            .handle_client_datagram(226_000, 0, cli_addr, &to_client[0].2)
+            .unwrap());
+        let unwrapped_down = client_auth.unwrap(&to_client[0].2).unwrap();
         assert_eq!(unwrapped_down, b"encrypted-downlink-ack-payload-1234");
     }
 
@@ -1521,11 +1562,15 @@ mod tests {
         let sent = tx_sock.send_batch(&refs).unwrap();
         assert_eq!(sent, 16);
 
-        let recvd = rx_sock.recv_batch(32).unwrap();
-        assert_eq!(recvd.len(), 16);
-        for (idx, (_, data)) in recvd.iter().enumerate() {
-            assert_eq!(data, &payloads[idx]);
-        }
+        let mut in_place_count = 0usize;
+        let got_n = rx_sock
+            .recv_batch_in_place(32, |_, slice| {
+                assert_eq!(slice, payloads[in_place_count].as_slice());
+                in_place_count += 1;
+            })
+            .unwrap();
+        assert_eq!(got_n, 16);
+        assert_eq!(in_place_count, 16);
 
         let snap = TelemetrySnapshot {
             goodput_bytes_total: 10_000_000,

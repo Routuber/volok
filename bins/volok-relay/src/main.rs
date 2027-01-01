@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! **Волок Каскад-Релей (`volok-relay`)** — Zero-Knowledge Multi-Hop & Fan-In Intermediate Relay.
+//! **Волок Каскад-Релей (`volok-relay v0.5.1`)** — Zero-Knowledge Multi-Hop & Fan-In Intermediate Relay.
 //!
 //! Forwards end-to-end encrypted `Noise_IK` sessions across domestic/transit entry IPs to a single
 //! final `volok-server` (or chained next-hop `volok-relay` nodes) **without holding any session/exit keys**:
-//! - Optional `12-byte` `RelayEnvelope` MAC shield (`0` replies & `0` upstream packets leaked on scanner probes),
+//! - Optional `20-byte` `RelayEnvelope v2` (`AES-128-GMAC-64` per-context directional subkey shield, `0` replies & `0` upstream packets leaked on scanner probes),
+//! - Zero-allocation `recv_batch_in_place` uplink forwarding on `RX_ARENA`,
 //! - Autonomous upstream Make-Before-Break port-range hopping (`16 KB / 24-pkt` cross-border stateful middlebox freeze rebalancing),
 //! - Zero-drop live `SIGHUP` / file-mtime hot-reload of `next_hops` & automatic dead-hop failover,
 //! - Optional `TCP/443 TLS 1.3` ingress -> `UDP` backbone protocol conversion.
@@ -31,7 +32,7 @@ use vlk_wire::TcpRecordFramer;
 #[command(
     name = "volok-relay",
     version,
-    about = "Волок (Volok v0.4) Zero-Knowledge Multi-Relay Cascade Node — Routuber.org"
+    about = "Волок (Volok v0.5.1) Zero-Knowledge Multi-Relay Cascade Node — Routuber.org"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -102,7 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::KeygenToken => {
             let kp = StaticKeypair::generate()?;
-            println!("# Волок (Volok v0.4) Zero-Knowledge Cascade Relay Auth Token — https://routuber.org");
+            println!("# Волок (Volok v0.5.1) Zero-Knowledge Cascade Relay Auth Token — https://routuber.org");
             println!("relay_token_hex = \"{}\"", encode_hex_32(&kp.private));
         }
         Commands::PrintDefaultConfig => {
@@ -112,7 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..RelayNodeConfig::default()
             };
             println!(
-                "# Волок (Volok v0.4) Intermediate Cascade Relay Config (Apache-2.0 — Routuber.org)\n{}",
+                "# Волок (Volok v0.5.1) Intermediate Cascade Relay Config (Apache-2.0 — Routuber.org)\n{}",
                 toml::to_string_pretty(&cfg)?
             );
         }
@@ -260,11 +261,9 @@ async fn run_relay_daemon(config_path: &Path) -> Result<(), Box<dyn std::error::
                 }
 
                 for (s_idx, sock) in sockets.iter().enumerate() {
-                    if let Ok(batch) = sock.recv_batch(64) {
-                        for (cli_addr, pkt) in batch {
-                            let _ = engine.handle_client_datagram(now_us, s_idx, cli_addr, &pkt);
-                        }
-                    }
+                    let _ = sock.recv_batch_in_place(64, |cli_addr, pkt| {
+                        let _ = engine.handle_client_datagram(now_us, s_idx, cli_addr, pkt);
+                    });
                 }
 
                 while let Ok(tp) = tcp_in_rx.try_recv() {

@@ -25,11 +25,13 @@ use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes128Gcm, Nonce as Aes128Nonce, Tag as Aes128Tag};
 use blake2::{Blake2s256, Digest};
 use hkdf::Hkdf;
+use rand::rngs::OsRng;
 use rand::RngCore;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 /// Minimum RFC 9000 §14.1 QUIC Initial datagram size (`1200 B`).
@@ -123,6 +125,36 @@ pub enum WireError {
     BufferTooSmall,
     #[error("invalid CPS signature template: {0}")]
     InvalidCpsTemplate(String),
+    #[error("relay envelope authentication or key derivation failed")]
+    RelayAuthFailed,
+}
+
+/// Generates a cryptographically unpredictable `(dcid, scid)` pair from OS CSPRNG (`RFC 9000 §7.2`),
+/// ensuring zero timestamp correlation across rapid or concurrent client launches.
+pub fn generate_random_cid_pair() -> ([u8; 8], [u8; 8]) {
+    let mut dcid = [0u8; 8];
+    let mut scid = [0u8; 8];
+    OsRng.fill_bytes(&mut dcid);
+    OsRng.fill_bytes(&mut scid);
+    if dcid == scid {
+        scid[0] ^= 0x5A;
+    }
+    (dcid, scid)
+}
+
+/// Draws a randomized compact QUIC Initial target size in `[1200 ..= 1248] B` from OS CSPRNG,
+/// avoiding multiples of 16 both bare and after `RELAY_ENVELOPE_OVERHEAD` (`20 B`) wrapping when `avoid_mod16` is set.
+pub fn random_initial_datagram_target(avoid_mod16: bool) -> usize {
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    let base = u64::from_le_bytes(rnd);
+    for step in 0..49usize {
+        let cand = QUIC_INITIAL_MIN_LEN + (((base as usize).wrapping_add(step)) % 49);
+        if !avoid_mod16 || (cand % 16 != 0 && (cand + RELAY_ENVELOPE_OVERHEAD) % 16 != 0) {
+            return cand;
+        }
+    }
+    1231
 }
 
 /// TLS 1.3 `HKDF-Expand-Label` (`RFC 8446 §7.1`).
@@ -2086,66 +2118,312 @@ impl ReplayWindow2048 {
     }
 }
 
-/// Length of the zero-knowledge anti-probing cascade relay header (`4B random salt + 8B AES-128-GMAC tag`).
-pub const RELAY_ENVELOPE_OVERHEAD: usize = 12;
+/// Length of the zero-knowledge cascade relay envelope v2:
+/// `8B CSPRNG sender context_id (bit 0 = direction) + 4B monotonic packet_seq + 8B AES-128-GMAC-64 tag = 20 B`.
+pub const RELAY_ENVELOPE_OVERHEAD: usize = 20;
 
-/// Pre-expanded hardware-accelerated **RFC 4543 `AES-128-GMAC`** relay authenticator:
-/// executes in `< 120 ns` (`~1.0 cycle/byte`) using ARMv8 `AESE + PMULL` (`MT7981` / `Cortex-A53`)
-/// and `x86_64` `AES-NI + PCLMULQDQ`, eliminating the `41%` software `BLAKE2s` tax on embedded routers
-/// while authenticating 100% of `inner_pkt` bytes with zero key exposure on intermediate relays.
+/// Default maximum packets encrypted under a single derived `(context_id, AES-128-GMAC subkey)`
+/// before automatic CSPRNG subkey rotation (`2^30` = 1,073,741,824 packets, strictly preventing `u32` wrap).
+pub const DEFAULT_RELAY_REKEY_LIMIT: u32 = 1 << 30;
+
+/// Directional domain tag encoded in `context_id & 1` and bound into `BLAKE2s-256` subkey derivation:
+/// - `Uplink` (`0`): Client -> Relay, or Relay_i -> Relay_{i+1}
+/// - `Downlink` (`1`): Relay -> Client, or Relay_{i+1} -> Relay_i
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayDirection {
+    Uplink = 0,
+    Downlink = 1,
+}
+
+impl RelayDirection {
+    #[inline]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Uplink => Self::Downlink,
+            Self::Downlink => Self::Uplink,
+        }
+    }
+}
+
+fn draw_relay_context_id(direction: RelayDirection, avoid: Option<u64>) -> u64 {
+    loop {
+        let mut raw = [0u8; 8];
+        OsRng.fill_bytes(&mut raw);
+        let cid = (u64::from_be_bytes(raw) & !1u64) | (direction as u64);
+        if cid > 1 && Some(cid) != avoid {
+            return cid;
+        }
+    }
+}
+
+fn derive_relay_context_subkey(
+    relay_token: &[u8; 32],
+    direction: RelayDirection,
+    context_id: u64,
+) -> (Aes128Gcm, [u8; 8]) {
+    let mut kdf = Blake2s256::new();
+    kdf.update(b"VOLOK-RELAY-GMAC64-V2");
+    kdf.update([direction as u8]);
+    kdf.update(relay_token);
+    kdf.update(context_id.to_be_bytes());
+    let derived = kdf.finalize();
+    let mut key_16 = [0u8; 16];
+    let mut iv_prefix = [0u8; 8];
+    key_16.copy_from_slice(&derived[0..16]);
+    iv_prefix.copy_from_slice(&derived[16..24]);
+    (Aes128Gcm::new((&key_16).into()), iv_prefix)
+}
+
+#[inline]
+fn try_compute_gmac64(
+    gmac: &Aes128Gcm,
+    iv_prefix: [u8; 8],
+    context_id: u64,
+    seq: u32,
+    inner_pkt: &[u8],
+) -> Result<[u8; 8], WireError> {
+    let mut nonce = [0u8; 12];
+    nonce[0..8].copy_from_slice(&iv_prefix);
+    nonce[8..12].copy_from_slice(&seq.to_be_bytes());
+    // Bind `context_id || seq` and `inner_pkt` without heap allocation by passing `inner_pkt` as AAD
+    // (`context_id` and `direction` are already cryptographically bound into `gmac` key and `iv_prefix`).
+    let _ = context_id;
+    let mut empty_plain: [u8; 0] = [];
+    let full_tag = gmac
+        .encrypt_in_place_detached(Aes128Nonce::from_slice(&nonce), inner_pkt, &mut empty_plain)
+        .map_err(|_| WireError::RelayAuthFailed)?;
+    let mut tag8 = [0u8; 8];
+    tag8.copy_from_slice(&full_tag[..8]);
+    Ok(tag8)
+}
+
+struct RelayTxState {
+    context_id: u64,
+    gmac: Aes128Gcm,
+    iv_prefix: [u8; 8],
+    next_seq: u32,
+    rekey_limit: u32,
+    rotations: u64,
+}
+
+impl RelayTxState {
+    fn new(token: &[u8; 32], direction: RelayDirection, rekey_limit: u32) -> Self {
+        let cid = draw_relay_context_id(direction, None);
+        let (gmac, iv_prefix) = derive_relay_context_subkey(token, direction, cid);
+        Self {
+            context_id: cid,
+            gmac,
+            iv_prefix,
+            next_seq: 0,
+            rekey_limit: rekey_limit.max(1),
+            rotations: 0,
+        }
+    }
+
+    fn rotate(&mut self, token: &[u8; 32], direction: RelayDirection) {
+        let next_cid = draw_relay_context_id(direction, Some(self.context_id));
+        let (gmac, iv_prefix) = derive_relay_context_subkey(token, direction, next_cid);
+        self.context_id = next_cid;
+        self.gmac = gmac;
+        self.iv_prefix = iv_prefix;
+        self.next_seq = 0;
+        self.rotations += 1;
+    }
+}
+
+struct RelayRxSlot {
+    context_id: u64,
+    gmac: Aes128Gcm,
+    iv_prefix: [u8; 8],
+    replay: ReplayWindow8192,
+    last_seq: u32,
+}
+
+struct RelayRxCache {
+    sets: Vec<[Option<RelayRxSlot>; 2]>,
+}
+
+impl RelayRxCache {
+    fn new() -> Self {
+        let mut sets = Vec::with_capacity(64);
+        for _ in 0..64 {
+            sets.push([None, None]);
+        }
+        Self { sets }
+    }
+
+    fn verify_and_accept(
+        &mut self,
+        token: &[u8; 32],
+        expected_dir: RelayDirection,
+        context_id: u64,
+        seq: u32,
+        got_tag: &[u8],
+        inner_pkt: &[u8],
+    ) -> Result<(), WireError> {
+        let idx = ((context_id >> 1) as usize) & 63;
+        let pair = &mut self.sets[idx];
+
+        let slot_pos = if pair[0].as_ref().is_some_and(|s| s.context_id == context_id) {
+            0
+        } else if pair[1].as_ref().is_some_and(|s| s.context_id == context_id) {
+            1
+        } else {
+            let (gmac, iv_prefix) = derive_relay_context_subkey(token, expected_dir, context_id);
+            let replace_pos = if pair[0].is_none() {
+                0
+            } else if pair[1].is_none() {
+                1
+            } else {
+                usize::from(
+                    pair[0].as_ref().map_or(0, |s| s.last_seq)
+                        > pair[1].as_ref().map_or(0, |s| s.last_seq),
+                )
+            };
+            pair[replace_pos] = Some(RelayRxSlot {
+                context_id,
+                gmac,
+                iv_prefix,
+                replay: ReplayWindow8192::new(),
+                last_seq: 0,
+            });
+            replace_pos
+        };
+
+        let Some(slot) = pair[slot_pos].as_mut() else {
+            return Err(WireError::RelayAuthFailed);
+        };
+        if !slot.replay.check(u64::from(seq)) {
+            return Err(WireError::InvalidHeader);
+        }
+        let expected_tag =
+            try_compute_gmac64(&slot.gmac, slot.iv_prefix, context_id, seq, inner_pkt)?;
+        let mut diff = 0u8;
+        for i in 0..8 {
+            diff |= got_tag[i] ^ expected_tag[i];
+        }
+        if diff != 0 {
+            return Err(WireError::InvalidHeader);
+        }
+        if !slot.replay.accept(u64::from(seq)) {
+            return Err(WireError::InvalidHeader);
+        }
+        slot.last_seq = slot.last_seq.max(seq);
+        Ok(())
+    }
+}
+
+/// Hardware-accelerated Volok `AES-128-GMAC-64` (`RelayEnvelope v2`, `20 B`) authenticator with:
+/// - **Per-instance CSPRNG `context_id` subkey derivation**: distinct `AES-128` key + `64-bit` IV salt
+///   across clients, restarts, and uplink/downlink directions (preventing NIST SP 800-38D / RFC 4543 §2
+///   key-nonce reuse across senders, directions, and restarts),
+/// - **Automatic subkey rotation** prior to sequence-number exhaustion (`DEFAULT_RELAY_REKEY_LIMIT = 2^30`),
+/// - **Fail-closed tag generation** (`Result`, zero silent fallback) and per-context `ReplayWindow8192` anti-replay.
 #[derive(Clone)]
 pub struct RelayAuthenticator {
     token: [u8; 32],
-    gmac: Aes128Gcm,
-    iv_prefix: [u8; 8],
+    tx_direction: RelayDirection,
+    expected_rx_direction: RelayDirection,
+    tx_state: Arc<Mutex<RelayTxState>>,
+    rx_cache: Arc<Mutex<RelayRxCache>>,
 }
 
 impl RelayAuthenticator {
+    /// Creates a client-side (or upstream-facing relay leg) authenticator:
+    /// wraps `Uplink` (`bit 0 = 0`) envelopes and verifies incoming `Downlink` (`bit 0 = 1`) envelopes.
+    pub fn new_client_side(relay_token: &[u8; 32]) -> Self {
+        Self::with_directions(
+            relay_token,
+            RelayDirection::Uplink,
+            RelayDirection::Downlink,
+            DEFAULT_RELAY_REKEY_LIMIT,
+        )
+    }
+
+    /// Creates a relay downstream-listener authenticator:
+    /// verifies incoming `Uplink` (`bit 0 = 0`) envelopes from clients and wraps `Downlink` (`bit 0 = 1`) replies.
+    pub fn new_relay_side(relay_token: &[u8; 32]) -> Self {
+        Self::with_directions(
+            relay_token,
+            RelayDirection::Downlink,
+            RelayDirection::Uplink,
+            DEFAULT_RELAY_REKEY_LIMIT,
+        )
+    }
+
+    /// Symmetric single-direction helper (`Uplink -> Uplink`) for standalone microbenchmarks and unit tests.
     pub fn new(relay_token: &[u8; 32]) -> Self {
-        let mut kdf = Blake2s256::new();
-        kdf.update(b"volok-relay-aes128-gmac-v05");
-        kdf.update(relay_token);
-        let derived = kdf.finalize();
-        let mut key_16 = [0u8; 16];
-        let mut iv_prefix = [0u8; 8];
-        key_16.copy_from_slice(&derived[0..16]);
-        iv_prefix.copy_from_slice(&derived[16..24]);
-        let gmac = Aes128Gcm::new((&key_16).into());
+        Self::with_directions(
+            relay_token,
+            RelayDirection::Uplink,
+            RelayDirection::Uplink,
+            DEFAULT_RELAY_REKEY_LIMIT,
+        )
+    }
+
+    pub fn with_directions(
+        relay_token: &[u8; 32],
+        tx_direction: RelayDirection,
+        expected_rx_direction: RelayDirection,
+        rekey_limit: u32,
+    ) -> Self {
         Self {
             token: *relay_token,
-            gmac,
-            iv_prefix,
+            tx_direction,
+            expected_rx_direction,
+            tx_state: Arc::new(Mutex::new(RelayTxState::new(
+                relay_token,
+                tx_direction,
+                rekey_limit,
+            ))),
+            rx_cache: Arc::new(Mutex::new(RelayRxCache::new())),
         }
     }
 
-    #[inline]
-    pub fn compute_mac8(&self, salt: [u8; 4], inner_pkt: &[u8]) -> [u8; 8] {
-        let mut nonce = [0u8; 12];
-        nonce[0..8].copy_from_slice(&self.iv_prefix);
-        nonce[8..12].copy_from_slice(&salt);
-        let mut empty_plain: [u8; 0] = [];
-        let mut tag8 = [0u8; 8];
-        if let Ok(full_tag) = self.gmac.encrypt_in_place_detached(
-            Aes128Nonce::from_slice(&nonce),
-            inner_pkt,
-            &mut empty_plain,
-        ) {
-            tag8.copy_from_slice(&full_tag[..8]);
-        }
-        tag8
+    /// Returns `(current_context_id, next_seq, total_subkey_rotations)` for diagnostics and audit tests.
+    pub fn tx_context_snapshot(&self) -> Result<(u64, u32, u64), WireError> {
+        let guard = self
+            .tx_state
+            .lock()
+            .map_err(|_| WireError::RelayAuthFailed)?;
+        Ok((guard.context_id, guard.next_seq, guard.rotations))
     }
 
+    /// Fail-closed hardware-accelerated envelope wrapper (`[8B context_id || 4B seq || 8B tag || inner_pkt]`).
     #[inline]
-    pub fn wrap(&self, nonce_salt: u32, inner_pkt: &[u8], out: &mut Vec<u8>) {
-        let salt = nonce_salt.to_be_bytes();
-        let mac8 = self.compute_mac8(salt, inner_pkt);
+    pub fn try_wrap(&self, inner_pkt: &[u8], out: &mut Vec<u8>) -> Result<(), WireError> {
+        let (cid, seq, tag8) = {
+            let mut guard = self
+                .tx_state
+                .lock()
+                .map_err(|_| WireError::RelayAuthFailed)?;
+            if guard.next_seq >= guard.rekey_limit {
+                guard.rotate(&self.token, self.tx_direction);
+            }
+            let seq = guard.next_seq;
+            let cid = guard.context_id;
+            let tag = try_compute_gmac64(&guard.gmac, guard.iv_prefix, cid, seq, inner_pkt)?;
+            guard.next_seq = guard.next_seq.saturating_add(1);
+            (cid, seq, tag)
+        };
         out.clear();
         out.reserve(RELAY_ENVELOPE_OVERHEAD + inner_pkt.len());
-        out.extend_from_slice(&salt);
-        out.extend_from_slice(&mac8);
+        out.extend_from_slice(&cid.to_be_bytes());
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.extend_from_slice(&tag8);
         out.extend_from_slice(inner_pkt);
+        Ok(())
     }
 
+    /// Wraps `inner_pkt` using this authenticator's monotonic `RelayTxState` (`_legacy_hint` ignored).
+    #[inline]
+    pub fn wrap(&self, _legacy_hint: u32, inner_pkt: &[u8], out: &mut Vec<u8>) {
+        if self.try_wrap(inner_pkt, out).is_err() {
+            out.clear();
+        }
+    }
+
+    /// Verifies direction bit, per-context anti-replay window, and constant-time `AES-128-GMAC-64` tag.
     #[inline]
     pub fn unwrap<'a>(&self, wire_pkt: &'a [u8]) -> Result<&'a [u8], WireError> {
         if wire_pkt.len() <= RELAY_ENVELOPE_OVERHEAD {
@@ -2154,17 +2432,28 @@ impl RelayAuthenticator {
                 got: wire_pkt.len(),
             });
         }
-        let mut salt = [0u8; 4];
-        salt.copy_from_slice(&wire_pkt[0..4]);
+        let mut cid_bytes = [0u8; 8];
+        cid_bytes.copy_from_slice(&wire_pkt[0..8]);
+        let context_id = u64::from_be_bytes(cid_bytes);
+        if (context_id & 1) != (self.expected_rx_direction as u64) || context_id <= 1 {
+            return Err(WireError::RelayAuthFailed);
+        }
+        let seq = u32::from_be_bytes([wire_pkt[8], wire_pkt[9], wire_pkt[10], wire_pkt[11]]);
+        let got_tag = &wire_pkt[12..20];
         let inner = &wire_pkt[RELAY_ENVELOPE_OVERHEAD..];
-        let expected = self.compute_mac8(salt, inner);
-        let mut diff = 0u8;
-        for i in 0..8 {
-            diff |= wire_pkt[4 + i] ^ expected[i];
-        }
-        if diff != 0 {
-            return Err(WireError::InvalidHeader);
-        }
+
+        let mut cache = self
+            .rx_cache
+            .lock()
+            .map_err(|_| WireError::RelayAuthFailed)?;
+        cache.verify_and_accept(
+            &self.token,
+            self.expected_rx_direction,
+            context_id,
+            seq,
+            got_tag,
+            inner,
+        )?;
         Ok(inner)
     }
 }
@@ -2189,69 +2478,53 @@ pub fn compute_relay_mac8_blake2s_legacy(
 }
 
 std::thread_local! {
-    static RELAY_AUTH_CACHE: std::cell::RefCell<Vec<RelayAuthenticator>> =
+    static RELAY_AUTH_CACHE: std::cell::RefCell<Vec<([u8; 32], RelayAuthenticator)>> =
         std::cell::RefCell::new(Vec::with_capacity(8));
 }
 
-#[inline]
-fn compute_relay_mac8(relay_token: &[u8; 32], salt: [u8; 4], inner_pkt: &[u8]) -> [u8; 8] {
-    RELAY_AUTH_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        if let Some(existing) = cache.iter().find(|a| &a.token == relay_token) {
-            return existing.compute_mac8(salt, inner_pkt);
-        }
-        let auth = RelayAuthenticator::new(relay_token);
-        let mac = auth.compute_mac8(salt, inner_pkt);
-        if cache.len() >= 8 {
-            cache.remove(0);
-        }
-        cache.push(auth);
-        mac
-    })
-}
-
-/// Wraps an already-encrypted Volok wire datagram inside a `12-byte` uniform-entropy `RelayEnvelope`
-/// authenticated with `relay_token`. Intermediate `volok-relay` nodes verify and strip this envelope
-/// in `< 150 ns` without possessing the exit server's private key, dropping unauthorized active probes
-/// with **0 replies and 0 upstream packets forwarded to the hidden exit server**.
+/// Convenience stateless wrapper backed by a per-thread `RelayAuthenticator` (`Uplink` symmetric profile);
+/// production daemons (`volok-client`, `volok-relay`) use explicit directional `new_client_side` / `new_relay_side`.
 pub fn wrap_relay_envelope(
     relay_token: &[u8; 32],
-    nonce_salt: u32,
+    _legacy_hint: u32,
     inner_pkt: &[u8],
     out: &mut Vec<u8>,
 ) {
-    let salt = nonce_salt.to_be_bytes();
-    let mac8 = compute_relay_mac8(relay_token, salt, inner_pkt);
-    out.clear();
-    out.reserve(RELAY_ENVELOPE_OVERHEAD + inner_pkt.len());
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(&mac8);
-    out.extend_from_slice(inner_pkt);
+    RELAY_AUTH_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((_, existing)) = cache.iter().find(|(t, _)| t == relay_token) {
+            existing.wrap(0, inner_pkt, out);
+            return;
+        }
+        let auth = RelayAuthenticator::new(relay_token);
+        auth.wrap(0, inner_pkt, out);
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((*relay_token, auth));
+    });
 }
 
-/// Constant-time verifier and zero-copy unwrapper for `RelayEnvelope`.
+/// Convenience verifier matching `wrap_relay_envelope`.
 pub fn unwrap_relay_envelope<'a>(
     relay_token: &[u8; 32],
     wire_pkt: &'a [u8],
 ) -> Result<&'a [u8], WireError> {
-    if wire_pkt.len() <= RELAY_ENVELOPE_OVERHEAD {
-        return Err(WireError::Truncated {
-            needed: RELAY_ENVELOPE_OVERHEAD + 1,
-            got: wire_pkt.len(),
-        });
-    }
-    let mut salt = [0u8; 4];
-    salt.copy_from_slice(&wire_pkt[0..4]);
-    let inner = &wire_pkt[RELAY_ENVELOPE_OVERHEAD..];
-    let expected = compute_relay_mac8(relay_token, salt, inner);
-    let mut diff = 0u8;
-    for i in 0..8 {
-        diff |= wire_pkt[4 + i] ^ expected[i];
-    }
-    if diff != 0 {
-        return Err(WireError::InvalidHeader);
-    }
-    Ok(inner)
+    RELAY_AUTH_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((_, existing)) = cache.iter().find(|(t, _)| t == relay_token) {
+            return existing.unwrap(wire_pkt);
+        }
+        let auth = RelayAuthenticator::new(relay_token);
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((*relay_token, auth));
+        cache
+            .last()
+            .ok_or(WireError::RelayAuthFailed)
+            .and_then(|(_, a)| a.unwrap(wire_pkt))
+    })
 }
 
 #[cfg(test)]
@@ -2379,12 +2652,57 @@ mod tests {
         let token = [0x7Au8; 32];
         let wrong_token = [0x7Bu8; 32];
         let inner = b"encrypted-volok-1rtt-payload-to-exit";
+
+        // 1. Multi-client + restart + directional domain separation + auto-rekey before counter wrap
+        let client_a = RelayAuthenticator::with_directions(
+            &token,
+            RelayDirection::Uplink,
+            RelayDirection::Downlink,
+            8, // Force subkey rotation after 8 packets!
+        );
+        let client_b = RelayAuthenticator::new_client_side(&token);
+        let client_a_restarted = RelayAuthenticator::new_client_side(&token);
+        let relay = RelayAuthenticator::new_relay_side(&token);
+        let bad_relay = RelayAuthenticator::new_relay_side(&wrong_token);
+
+        let (cid_a0, _, _) = client_a.tx_context_snapshot().unwrap();
+        let (cid_b0, _, _) = client_b.tx_context_snapshot().unwrap();
+        let (cid_ar, _, _) = client_a_restarted.tx_context_snapshot().unwrap();
+        let (cid_rel, _, _) = relay.tx_context_snapshot().unwrap();
+        assert_ne!(cid_a0, cid_b0);
+        assert_ne!(cid_a0, cid_ar);
+        assert_eq!(cid_a0 & 1, 0); // Uplink bit = 0
+        assert_eq!(cid_rel & 1, 1); // Downlink bit = 1
+
+        let mut up_pkt = Vec::new();
+        for i in 0..20u32 {
+            client_a.try_wrap(inner, &mut up_pkt).unwrap();
+            assert_eq!(up_pkt.len(), RELAY_ENVELOPE_OVERHEAD + inner.len());
+            assert_eq!(relay.unwrap(&up_pkt).unwrap(), inner);
+            // Replay of exact same envelope must be rejected!
+            assert!(relay.unwrap(&up_pkt).is_err());
+            // Reflection attack (feeding an Uplink packet back into Client's Downlink verifier) must fail!
+            assert!(client_a.unwrap(&up_pkt).is_err());
+            assert!(bad_relay.unwrap(&up_pkt).is_err());
+            if i == 10 {
+                let (cid_rot, _, rots) = client_a.tx_context_snapshot().unwrap();
+                assert!(rots >= 1);
+                assert_ne!(cid_rot, cid_a0);
+            }
+        }
+
+        // Relay -> Client Downlink direction
+        let mut down_pkt = Vec::new();
+        relay.try_wrap(inner, &mut down_pkt).unwrap();
+        assert_eq!(client_a.unwrap(&down_pkt).unwrap(), inner);
+        // Reflecting Downlink packet back into Relay's Uplink verifier must fail!
+        assert!(relay.unwrap(&down_pkt).is_err());
+
+        // Bit-flip tamper check
         let mut wrapped = Vec::new();
-        wrap_relay_envelope(&token, 0x2027_0404, inner, &mut wrapped);
-        assert_eq!(wrapped.len(), RELAY_ENVELOPE_OVERHEAD + inner.len());
+        wrap_relay_envelope(&token, 0, inner, &mut wrapped);
         assert_eq!(unwrap_relay_envelope(&token, &wrapped).unwrap(), inner);
-        assert!(unwrap_relay_envelope(&wrong_token, &wrapped).is_err());
-        wrapped[15] ^= 0x01;
+        wrapped[22] ^= 0x01;
         assert!(unwrap_relay_envelope(&token, &wrapped).is_err());
     }
 

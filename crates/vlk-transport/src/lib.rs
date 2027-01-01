@@ -107,6 +107,8 @@ pub struct BbrPacer {
     last_refill_us: u64,
     pacing_gain: f64,
     max_burst_window_sec: f64,
+    loss_est_for_pacing: f64,
+    spread_cautious_burst: bool,
     strict_policer_mode: bool,
 }
 
@@ -131,6 +133,8 @@ impl BbrPacer {
             last_refill_us: 0,
             pacing_gain: 1.00,
             max_burst_window_sec: 0.040,
+            loss_est_for_pacing: 0.0,
+            spread_cautious_burst: false,
             strict_policer_mode: false,
         }
     }
@@ -277,6 +281,7 @@ impl BbrPacer {
             self.btl_bw_bps = max_bw.max(1_000_000);
         }
 
+        self.spread_cautious_burst = rtt_spread_us >= 8_000;
         let inflated = self.is_queue_inflated_with_spread(rtt_spread_us);
         let bw_grew = !first
             && !self.strict_policer_mode
@@ -286,7 +291,7 @@ impl BbrPacer {
             self.startup_rounds_left = 0;
             self.pacing_gain = 0.78;
         } else if bw_grew {
-            self.pacing_gain = 2.10;
+            self.pacing_gain = if rtt_spread_us >= 8_000 { 1.32 } else { 2.10 };
         } else if self.strict_policer_mode {
             self.pacing_gain = 1.04;
         } else {
@@ -306,8 +311,22 @@ impl BbrPacer {
         }
         let elapsed_us = now_us.saturating_sub(self.last_refill_us);
         self.last_refill_us = now_us;
-        let add = (self.btl_bw_bps as f64) * self.pacing_gain * (elapsed_us as f64) / 1_000_000.0;
-        let burst_cap = if self.peer_rx_rate_active {
+        // Compensate post-loss receiver delivery rate `(1 - L) * C` back to pre-loss wire capacity `C`
+        // when physical loss > 3% and link queue is not inflated, while keeping wire `Ack.delivered_bytes` 100% honest!
+        let loss_comp = if self.loss_est_for_pacing > 0.03
+            && !self.strict_policer_mode
+            && !self.spread_cautious_burst
+            && !self.is_queue_inflated()
+        {
+            1.0 / (1.0 - self.loss_est_for_pacing.min(0.36))
+        } else {
+            1.0
+        };
+        let add = (self.btl_bw_bps as f64) * loss_comp * self.pacing_gain * (elapsed_us as f64)
+            / 1_000_000.0;
+        let burst_cap = if self.spread_cautious_burst {
+            65_536.0
+        } else if self.peer_rx_rate_active {
             147_456.0
         } else {
             524_288.0
@@ -365,6 +384,8 @@ struct ReliableStream {
     fin_delivered: bool,
     rx_sync_dirty: bool,
     last_gap_report_us: u64,
+    last_window_announce_us: u64,
+    window_refresh_left: u8,
     reset: bool,
 }
 
@@ -386,6 +407,8 @@ impl ReliableStream {
             fin_delivered: false,
             rx_sync_dirty: false,
             last_gap_report_us: 0,
+            last_window_announce_us: 0,
+            window_refresh_left: 0,
             reset: false,
         }
     }
@@ -438,6 +461,46 @@ impl Default for SessionConfig {
 
 type QueuedStreamPacket = (Option<u8>, Option<(u32, u64)>, Vec<u8>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PktFlightState {
+    Empty,
+    InFlight,
+    Acked,
+    Lost,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TxPktLedgerSlot {
+    pkt_num: u64,
+    sent_us: u64,
+    path_id: u8,
+    ack_eliciting_bytes: u16,
+    state: PktFlightState,
+}
+
+impl Default for TxPktLedgerSlot {
+    fn default() -> Self {
+        Self {
+            pkt_num: 0,
+            sent_us: 0,
+            path_id: 0,
+            ack_eliciting_bytes: 0,
+            state: PktFlightState::Empty,
+        }
+    }
+}
+
+#[inline]
+fn is_frame_ack_eliciting(f: &Frame) -> bool {
+    !matches!(
+        f,
+        Frame::Padding { .. }
+            | Frame::Ack { .. }
+            | Frame::AckRanges { .. }
+            | Frame::PathProbeAck { .. }
+    )
+}
+
 pub struct TransportSession {
     cfg: SessionConfig,
     pool: PacketPool,
@@ -465,7 +528,9 @@ pub struct TransportSession {
     stream_rr_cursor: u32,
     /// BBR-paced shared queue for multi-stream FEC parity shards and L3 IP datagrams.
     outbound_wire_queue: VecDeque<(Option<u8>, Vec<u8>)>,
+    current_fec_block_path: Option<u8>,
     per_stream_window_bytes: u64,
+    last_data_activity_us: u64,
     in_flight_health_probes: VecDeque<(u64, u8, u32)>,
     next_health_seq: u32,
     last_health_probe_us: u64,
@@ -505,8 +570,13 @@ pub struct TransportSession {
     rx_measured_wire_rate_bps: u64,
     tx_pkt_seq: u64,
     peer_largest_acked_pkt: u64,
-    acked_cum_wire_bytes: u64,
-    tx_cum_wire_ring: Vec<(u64, u64)>,
+    settled_floor_pkt: u64,
+    ack_eliciting_in_flight_bytes: u64,
+    last_ack_eliciting_tx_us: u64,
+    last_ledger_sweep_us: u64,
+    tx_pkt_ledger: Vec<TxPktLedgerSlot>,
+    pub total_acked_packets: u64,
+    pub total_declared_lost_packets: u64,
     rtt_probe_pkt: Option<(u64, u64)>,
     measured_rtt_us: u64,
     rx_pkts_since_ack: u32,
@@ -563,7 +633,9 @@ impl TransportSession {
             per_stream_wire_queues: BTreeMap::new(),
             stream_rr_cursor: 0,
             outbound_wire_queue: VecDeque::new(),
+            current_fec_block_path: None,
             per_stream_window_bytes: DEFAULT_PER_STREAM_WINDOW_BYTES,
+            last_data_activity_us: 0,
             in_flight_health_probes: VecDeque::new(),
             next_health_seq: 1,
             last_health_probe_us: 0,
@@ -602,8 +674,13 @@ impl TransportSession {
             rx_measured_wire_rate_bps: 0,
             tx_pkt_seq: 0,
             peer_largest_acked_pkt: 0,
-            acked_cum_wire_bytes: 0,
-            tx_cum_wire_ring: vec![(0, 0); 8192],
+            settled_floor_pkt: 1,
+            ack_eliciting_in_flight_bytes: 0,
+            last_ack_eliciting_tx_us: 0,
+            last_ledger_sweep_us: 0,
+            tx_pkt_ledger: vec![TxPktLedgerSlot::default(); 8192],
+            total_acked_packets: 0,
+            total_declared_lost_packets: 0,
             rtt_probe_pkt: None,
             measured_rtt_us: 60_000,
             rx_pkts_since_ack: 0,
@@ -712,9 +789,10 @@ impl TransportSession {
                 return false;
             }
         }
-        let cushion = if is_short_flow { 1_048_576 } else { 0 };
-        self.inflight_unconsumed_stream_bytes()
-            < self.effective_stream_send_window().saturating_add(cushion)
+        if is_short_flow {
+            return true;
+        }
+        self.inflight_unconsumed_stream_bytes() < self.effective_stream_send_window()
     }
 
     /// Session-level capacity check (preserved for single-stream callers).
@@ -760,10 +838,11 @@ impl TransportSession {
             .clamp(30_000, 400_000)
     }
 
-    /// Exact un-drifting wire bytes currently in flight between sender and receiver's UDP socket loop.
+    /// Exact ack-eliciting wire bytes currently in flight (excluding non-ack-eliciting `Ack`/`PathProbeAck`
+    /// packets per RFC 9002 §2, and accounting per-packet `Acked` and `Lost` transitions separately).
     #[inline]
     pub fn wire_bytes_in_flight(&self) -> u64 {
-        self.tx_wire_bytes.saturating_sub(self.acked_cum_wire_bytes)
+        self.ack_eliciting_in_flight_bytes
     }
 
     /// BBRv3-style propagation-RTT wire congestion window (`cwnd`):
@@ -806,19 +885,180 @@ impl TransportSession {
         }
     }
 
-    fn record_tx_wire_seq(&mut self, now_us: u64, pkt_seq: u64, wire_len: usize) {
+    fn record_tx_wire_seq(
+        &mut self,
+        now_us: u64,
+        path_id: u8,
+        pkt_seq: u64,
+        wire_len: usize,
+        ack_eliciting: bool,
+    ) {
         self.tx_wire_bytes += wire_len as u64;
         self.tx_pkt_seq = pkt_seq;
         let idx = (pkt_seq as usize) & 8191;
-        self.tx_cum_wire_ring[idx] = (pkt_seq, self.tx_wire_bytes);
-        match self.rtt_probe_pkt {
-            None => {
-                self.rtt_probe_pkt = Some((self.tx_pkt_seq, now_us));
+        let prev = self.tx_pkt_ledger[idx];
+        if prev.state == PktFlightState::InFlight {
+            self.ack_eliciting_in_flight_bytes = self
+                .ack_eliciting_in_flight_bytes
+                .saturating_sub(u64::from(prev.ack_eliciting_bytes));
+        }
+        if ack_eliciting {
+            let ae = wire_len.min(u16::MAX as usize) as u16;
+            self.ack_eliciting_in_flight_bytes += u64::from(ae);
+            self.last_ack_eliciting_tx_us = now_us;
+            self.tx_pkt_ledger[idx] = TxPktLedgerSlot {
+                pkt_num: pkt_seq,
+                sent_us: now_us,
+                path_id,
+                ack_eliciting_bytes: ae,
+                state: PktFlightState::InFlight,
+            };
+            match self.rtt_probe_pkt {
+                None => {
+                    self.rtt_probe_pkt = Some((self.tx_pkt_seq, now_us));
+                }
+                Some((_, sent_us)) if now_us.saturating_sub(sent_us) > 400_000 => {
+                    self.rtt_probe_pkt = Some((self.tx_pkt_seq, now_us));
+                }
+                _ => {}
             }
-            Some((_, sent_us)) if now_us.saturating_sub(sent_us) > 500_000 => {
-                self.rtt_probe_pkt = Some((self.tx_pkt_seq, now_us));
+        } else {
+            self.tx_pkt_ledger[idx] = TxPktLedgerSlot {
+                pkt_num: pkt_seq,
+                sent_us: now_us,
+                path_id,
+                ack_eliciting_bytes: 0,
+                state: PktFlightState::Acked,
+            };
+        }
+    }
+
+    fn settle_acked_and_lost_packets(
+        &mut self,
+        now_us: u64,
+        largest_pkt: u64,
+        ack_bitmap: Option<u64>,
+        ranges: Option<&[(u64, u64)]>,
+        defer_loss_scan: bool,
+    ) {
+        if largest_pkt > self.peer_largest_acked_pkt {
+            self.peer_largest_acked_pkt = largest_pkt;
+        }
+        if let Some(bmap) = ack_bitmap {
+            for bit in 0..64u64 {
+                if (bmap & (1u64 << bit)) != 0 && largest_pkt >= bit {
+                    let pn = largest_pkt - bit;
+                    let idx = (pn as usize) & 8191;
+                    let slot = &mut self.tx_pkt_ledger[idx];
+                    if slot.pkt_num == pn && slot.state == PktFlightState::InFlight {
+                        self.ack_eliciting_in_flight_bytes = self
+                            .ack_eliciting_in_flight_bytes
+                            .saturating_sub(u64::from(slot.ack_eliciting_bytes));
+                        let spid = slot.path_id;
+                        slot.state = PktFlightState::Acked;
+                        self.total_acked_packets += 1;
+                        self.multipath.record_data_packet_outcome(spid, true);
+                    }
+                }
             }
-            _ => {}
+        }
+        if let Some(rngs) = ranges {
+            for &(s, e) in rngs {
+                let lo = s.max(largest_pkt.saturating_sub(8190));
+                let hi = e.min(largest_pkt);
+                for pn in lo..=hi {
+                    let idx = (pn as usize) & 8191;
+                    let slot = &mut self.tx_pkt_ledger[idx];
+                    if slot.pkt_num == pn && slot.state == PktFlightState::InFlight {
+                        self.ack_eliciting_in_flight_bytes = self
+                            .ack_eliciting_in_flight_bytes
+                            .saturating_sub(u64::from(slot.ack_eliciting_bytes));
+                        let spid = slot.path_id;
+                        slot.state = PktFlightState::Acked;
+                        self.total_acked_packets += 1;
+                        self.multipath.record_data_packet_outcome(spid, true);
+                    }
+                }
+            }
+        }
+
+        // If `ack_bitmap == u64::MAX` (all 64 recent packets contiguous, zero holes) and no SACK holes were reported,
+        // settle any older acknowledged packets (`< largest_pkt - 63`) that fell behind the 64-bit bitmap in fast bursts.
+        let settled_below = if ack_bitmap == Some(u64::MAX) && ranges.is_none() && largest_pkt > 64
+        {
+            Some(largest_pkt - 64)
+        } else if let Some(r_list) = ranges {
+            r_list.last().and_then(|&(low_s, low_e)| {
+                if low_e >= low_s.saturating_add(32)
+                    && largest_pkt > low_s
+                    && largest_pkt - low_s >= 512
+                {
+                    Some(low_s)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(prefix_end) = settled_below {
+            let start = self
+                .settled_floor_pkt
+                .max(prefix_end.saturating_sub(4096))
+                .max(1);
+            for pn in start..=prefix_end {
+                let idx = (pn as usize) & 8191;
+                let slot = &mut self.tx_pkt_ledger[idx];
+                if slot.pkt_num == pn && slot.state == PktFlightState::InFlight {
+                    self.ack_eliciting_in_flight_bytes = self
+                        .ack_eliciting_in_flight_bytes
+                        .saturating_sub(u64::from(slot.ack_eliciting_bytes));
+                    let spid = slot.path_id;
+                    slot.state = PktFlightState::Acked;
+                    self.total_acked_packets += 1;
+                    self.multipath.record_data_packet_outcome(spid, true);
+                }
+            }
+        }
+
+        if defer_loss_scan {
+            return;
+        }
+        let spread = self.multipath.active_rtt_spread_us();
+        let pkt_thresh = if spread >= 8_000 {
+            (((self.bbr.btl_bw_bps().saturating_mul(spread)) / 1_000_000) / 1000 + 48)
+                .clamp(64, 1024)
+        } else {
+            6u64
+        };
+        let loss_delay_us = (self.effective_session_rtt_us() + 8_000).clamp(25_000, 350_000);
+        if self.peer_largest_acked_pkt > pkt_thresh {
+            let max_check = self.peer_largest_acked_pkt - pkt_thresh;
+            let start = self
+                .settled_floor_pkt
+                .max(max_check.saturating_sub(4096))
+                .max(1);
+            let mut can_advance_floor = start == self.settled_floor_pkt;
+            for pn in start..=max_check {
+                let idx = (pn as usize) & 8191;
+                let slot = &mut self.tx_pkt_ledger[idx];
+                if slot.pkt_num == pn && slot.state == PktFlightState::InFlight {
+                    if now_us.saturating_sub(slot.sent_us) >= loss_delay_us {
+                        self.ack_eliciting_in_flight_bytes = self
+                            .ack_eliciting_in_flight_bytes
+                            .saturating_sub(u64::from(slot.ack_eliciting_bytes));
+                        let spid = slot.path_id;
+                        slot.state = PktFlightState::Lost;
+                        self.total_declared_lost_packets += 1;
+                        self.multipath.record_data_packet_outcome(spid, false);
+                    } else {
+                        can_advance_floor = false;
+                    }
+                }
+                if can_advance_floor {
+                    self.settled_floor_pkt = pn + 1;
+                }
+            }
         }
     }
 
@@ -833,20 +1073,23 @@ impl TransportSession {
     fn compute_advertised_rwnd(&self) -> u32 {
         let max_rx_buf =
             (self.quota.max_bytes() * 7 / 4).clamp(524_288, MAX_STREAM_RWND_BYTES as usize);
-        let free_buf = max_rx_buf.saturating_sub(self.rx_buffered_stream_bytes);
-        if free_buf < 32_768 {
-            return 32_768;
+        if self.rx_buffered_stream_bytes + 32_768 >= max_rx_buf {
+            return (self.rx_buffered_stream_bytes as u32).max(32_768);
         }
         let rtt_us = self.effective_session_rtt_us();
         let est_bytes_per_sec = self.rx_measured_drain_bps.max(self.cfg.initial_bw_bps);
-        // Target ~4.0x true BDP + 384 KiB cushion (supporting 2-3 RTT Parity-ARQ reassembly under 30% loss),
-        // strictly bounded by actual free session buffer so constrained routers never overflow!
-        let bdp_target = ((u128::from(est_bytes_per_sec) * u128::from(rtt_us) * 40) / 10_000_000)
+        // `inflight_unconsumed_stream_bytes` on the sender already equals `(rx_buffered_stream_bytes + wire_in_flight)`.
+        // Therefore `rwnd_bytes` represents the total allowed unconsumed session budget (`<= max_rx_buf`):
+        // scale active window above currently paused/buffered bytes by ~4.0x BDP, capped strictly at `max_rx_buf`!
+        let bdp_headroom = ((u128::from(est_bytes_per_sec) * u128::from(rtt_us) * 40) / 10_000_000)
             as usize
             + 393_216;
-        let chosen = bdp_target
+        let desired_total = self
+            .rx_buffered_stream_bytes
+            .saturating_add(bdp_headroom.max(524_288));
+        let chosen = desired_total
             .clamp(524_288, MAX_STREAM_RWND_BYTES as usize)
-            .min(free_buf);
+            .min(max_rx_buf);
         (chosen as u32).max(32_768)
     }
 
@@ -879,6 +1122,7 @@ impl TransportSession {
         if pkt.len() > self.max_unfragmented_gaming_len() {
             return self.send_oversized_ip_over_stream0(now_us, pkt);
         }
+        self.last_data_activity_us = now_us;
         self.tx_goodput_bytes += pkt.len() as u64;
         let loss = self.fec_enc.effective_loss();
         let disp = self.gaming_tx.encode_immediate(pkt, loss);
@@ -952,11 +1196,22 @@ impl TransportSession {
             self.tx_goodput_bytes += pkt.len() as u64;
             self.tx_encode_scratch.clear();
             Frame::encode_ip_slice_into(pkt, &mut self.tx_encode_scratch);
+            self.last_data_activity_us = now_us;
+            let chosen_path = self.multipath.select_tx_path_for_stream(
+                now_us,
+                None,
+                pkt.len() + 32,
+                self.bbr.btl_bw_bps(),
+            );
             if self.fec_enc.compute_parity_m(self.cfg.fec.max_k) == 0 {
-                self.enqueue_direct_fastpath_inner(now_us, false);
+                self.enqueue_direct_fastpath_on_path(Some(chosen_path), false);
             } else {
+                let block_path = *self.current_fec_block_path.get_or_insert(chosen_path);
                 let shards = self.fec_enc.push_payload(now_us, &self.tx_encode_scratch)?;
-                self.enqueue_fec_shards(now_us, shards);
+                if !shards.is_empty() {
+                    self.current_fec_block_path = None;
+                    self.enqueue_fec_shards_on_path(Some(block_path), shards, false);
+                }
             }
         } else {
             self.send_oversized_ip_over_stream0(now_us, pkt)?;
@@ -985,6 +1240,7 @@ impl TransportSession {
                 .find(|(_, s)| s.is_fully_closed())
                 .map(|(id, _)| id)
             {
+                self.multipath.unpin_stream(done_id);
                 self.streams.remove(&done_id);
             } else {
                 return Err(TransportError::TooManyStreams(self.cfg.max_streams));
@@ -1044,21 +1300,29 @@ impl TransportSession {
                     false,
                 );
             } else {
+                let block_path = *self.current_fec_block_path.get_or_insert(chosen_path);
                 let shards = self.fec_enc.push_payload(now_us, &self.tx_encode_scratch)?;
-                self.enqueue_fec_shards(now_us, shards);
+                if !shards.is_empty() {
+                    self.current_fec_block_path = None;
+                    self.enqueue_fec_shards_on_path(Some(block_path), shards, false);
+                }
             }
+            self.last_data_activity_us = now_us;
             return Ok(0);
         }
 
-        let is_short_flow = self
-            .streams
-            .get(&stream_id)
-            .is_none_or(|s| s.tx_offset <= 262_144);
-        let session_cushion = if is_short_flow { 1_048_576 } else { 0 };
-        let session_rem =
+        let cur_tx_off = self.streams.get(&stream_id).map_or(0, |s| s.tx_offset);
+        let is_short_flow = cur_tx_off < 262_144;
+        let session_rem = if is_short_flow {
+            (262_144u64.saturating_sub(cur_tx_off) as usize).max(
+                self.effective_stream_send_window()
+                    .saturating_sub(self.inflight_unconsumed_stream_bytes())
+                    as usize,
+            )
+        } else {
             self.effective_stream_send_window()
-                .saturating_add(session_cushion)
-                .saturating_sub(self.inflight_unconsumed_stream_bytes()) as usize;
+                .saturating_sub(self.inflight_unconsumed_stream_bytes()) as usize
+        };
         let stream_rem = self.streams.get(&stream_id).map_or(init_stream_win, |s| {
             s.peer_max_stream_data.saturating_sub(s.tx_offset)
         }) as usize;
@@ -1134,10 +1398,18 @@ impl TransportSession {
                     false,
                 );
             } else {
-                let shards = self.fec_enc.push_payload(now_us, &self.tx_encode_scratch)?;
-                self.enqueue_fec_shards(now_us, shards);
+                let block_path = *self.current_fec_block_path.get_or_insert(chosen_path);
+                let mut shards = self.fec_enc.push_payload(now_us, &self.tx_encode_scratch)?;
+                if fin_here && short_now {
+                    shards.extend(self.fec_enc.flush(now_us)?);
+                }
+                if !shards.is_empty() {
+                    self.current_fec_block_path = None;
+                    self.enqueue_fec_shards_on_path(Some(block_path), shards, short_now);
+                }
             }
 
+            self.last_data_activity_us = now_us;
             written += take;
             rem_window -= take;
             self.tx_goodput_bytes += take as u64;
@@ -1148,6 +1420,7 @@ impl TransportSession {
     }
 
     pub fn close_stream(&mut self, stream_id: u32) {
+        self.multipath.unpin_stream(stream_id);
         self.per_stream_wire_queues.remove(&stream_id);
         if let Some(removed) = self.streams.remove(&stream_id) {
             let unacked: usize = removed.tx_unacked.values().map(|s| s.data.len()).sum();
@@ -1166,13 +1439,13 @@ impl TransportSession {
         self.quota.allocated_slots() <= 8 && self.streams.len() <= 2
     }
 
-    fn enqueue_direct_fastpath_inner(&mut self, _now_us: u64, front_priority: bool) {
+    fn enqueue_direct_fastpath_on_path(&mut self, opt_path: Option<u8>, front_priority: bool) {
         self.total_fastpath_datagrams += 1;
         let plain = self.tx_encode_scratch.clone();
         if front_priority {
-            self.outbound_wire_queue.push_front((None, plain));
+            self.outbound_wire_queue.push_front((opt_path, plain));
         } else {
-            self.outbound_wire_queue.push_back((None, plain));
+            self.outbound_wire_queue.push_back((opt_path, plain));
         }
     }
 
@@ -1199,17 +1472,14 @@ impl TransportSession {
         }
     }
 
-    fn enqueue_fec_shards(&mut self, now_us: u64, shards: Vec<Frame>) {
-        self.enqueue_fec_shards_ordered(now_us, shards, false);
+    fn enqueue_fec_shards_front(&mut self, _now_us: u64, shards: Vec<Frame>) {
+        let best_pid = self.multipath.select_tx_path();
+        self.enqueue_fec_shards_on_path(Some(best_pid), shards, true);
     }
 
-    fn enqueue_fec_shards_front(&mut self, now_us: u64, shards: Vec<Frame>) {
-        self.enqueue_fec_shards_ordered(now_us, shards, true);
-    }
-
-    fn enqueue_fec_shards_ordered(
+    fn enqueue_fec_shards_on_path(
         &mut self,
-        _now_us: u64,
+        opt_path: Option<u8>,
         shards: Vec<Frame>,
         front_priority: bool,
     ) {
@@ -1218,7 +1488,7 @@ impl TransportSession {
             for sf in shards {
                 let mut plain = Vec::with_capacity(1400);
                 sf.encode_into(&mut plain);
-                front_batch.push((None, plain));
+                front_batch.push((opt_path, plain));
             }
             for item in front_batch.into_iter().rev() {
                 self.outbound_wire_queue.push_front(item);
@@ -1227,7 +1497,7 @@ impl TransportSession {
             for sf in shards {
                 let mut plain = Vec::with_capacity(1400);
                 sf.encode_into(&mut plain);
-                self.outbound_wire_queue.push_back((None, plain));
+                self.outbound_wire_queue.push_back((opt_path, plain));
             }
         }
     }
@@ -1561,8 +1831,24 @@ impl TransportSession {
             self.largest_rx_pkt = pkt_num;
             self.largest_rx_pkt_ts_us = now_us;
         }
-        self.rx_pkts_since_ack += 1;
+        if frames.iter().any(is_frame_ack_eliciting) {
+            self.rx_pkts_since_ack += 1;
+        }
+        if frames.iter().any(|f| {
+            matches!(
+                f,
+                Frame::GamingData { .. }
+                    | Frame::GamingParity { .. }
+                    | Frame::FecShard { .. }
+                    | Frame::IpPacket { .. }
+                    | Frame::StreamData { .. }
+                    | Frame::NackNeedRepair { .. }
+            )
+        }) {
+            self.last_data_activity_us = now_us;
+        }
         self.sync_adaptive_reorder_grace();
+        let has_companion_ack_ranges = frames.iter().any(|f| matches!(f, Frame::AckRanges { .. }));
 
         for frame in frames {
             match frame {
@@ -1606,17 +1892,16 @@ impl TransportSession {
                     ack_delay_us,
                     delivered_bytes,
                     wire_loss_permille,
+                    ack_bitmap,
                     ..
                 } => {
-                    if largest_pkt > self.peer_largest_acked_pkt {
-                        self.peer_largest_acked_pkt = largest_pkt;
-                        let entry = self.tx_cum_wire_ring[(largest_pkt as usize) & 8191];
-                        if entry.0 == largest_pkt && entry.1 > self.acked_cum_wire_bytes {
-                            self.acked_cum_wire_bytes = entry.1;
-                        } else if largest_pkt >= self.tx_pkt_seq {
-                            self.acked_cum_wire_bytes = self.tx_wire_bytes;
-                        }
-                    }
+                    self.settle_acked_and_lost_packets(
+                        now_us,
+                        largest_pkt,
+                        Some(ack_bitmap),
+                        None,
+                        has_companion_ack_ranges,
+                    );
                     let mut ack_rtt = None;
                     if let Some((probe_seq, sent_us)) = self.rtt_probe_pkt {
                         if largest_pkt >= probe_seq && now_us > sent_us {
@@ -1662,15 +1947,13 @@ impl TransportSession {
                     wire_loss_permille,
                     ranges,
                 } => {
-                    if largest_pkt > self.peer_largest_acked_pkt {
-                        self.peer_largest_acked_pkt = largest_pkt;
-                        let entry = self.tx_cum_wire_ring[(largest_pkt as usize) & 8191];
-                        if entry.0 == largest_pkt && entry.1 > self.acked_cum_wire_bytes {
-                            self.acked_cum_wire_bytes = entry.1;
-                        } else if largest_pkt >= self.tx_pkt_seq {
-                            self.acked_cum_wire_bytes = self.tx_wire_bytes;
-                        }
-                    }
+                    self.settle_acked_and_lost_packets(
+                        now_us,
+                        largest_pkt,
+                        None,
+                        Some(&ranges),
+                        false,
+                    );
                     if let Some((probe_seq, sent_us)) = self.rtt_probe_pkt {
                         if largest_pkt >= probe_seq && now_us > sent_us {
                             let sample = now_us
@@ -1738,6 +2021,9 @@ impl TransportSession {
                     sent_ts_us,
                     ..
                 } => {
+                    // Return `PathProbeAck` on the responder's healthiest active path (`None`):
+                    // preserves exact forward one-way delay differences (`OWD_fwd(i) - OWD_fwd(j)`)
+                    // while isolating forward-path probe survival from asymmetric reverse-path loss!
                     let _ = rx_path_id;
                     self.pending_control_frames.push_back((
                         None,
@@ -1767,12 +2053,14 @@ impl TransportSession {
                         {
                             self.in_flight_health_probes.remove(pos);
                         }
-                        self.multipath.record_rtt_and_ack(probed_path, rtt_us, 0.0);
+                        self.multipath.on_path_probe_ack(probed_path, rtt_us);
                         self.sync_adaptive_reorder_grace();
                     } else {
                         self.sizing.on_probe_ack(pair_seq, is_large);
                     }
-                    self.bbr.on_rtt_sample(rtt_us);
+                    if probed_path == self.multipath.select_sticky_best_gaming_path() {
+                        self.bbr.on_rtt_sample(rtt_us);
+                    }
                     self.fec_enc.set_queue_inflated(
                         self.bbr
                             .is_queue_inflated_with_spread(self.multipath.active_rtt_spread_us()),
@@ -1841,9 +2129,22 @@ impl TransportSession {
                 let mut eff_offset = offset;
                 if eff_offset < st.rx_contiguous_offset {
                     if seg_end <= st.rx_contiguous_offset {
-                        // Pure duplicate of already-delivered bytes -> ACK back so sender frees ring
                         st.rx_sync_dirty = true;
                         self.stream_sync_needed = true;
+                        if st.advertised_max_stream_data > st.rx_contiguous_offset + 32_768
+                            && now_us.saturating_sub(st.last_window_announce_us) >= 120_000
+                        {
+                            st.last_window_announce_us = now_us;
+                            let max_sd = st.advertised_max_stream_data;
+                            self.pending_control_frames.push_back((
+                                None,
+                                Frame::StreamWindow {
+                                    stream_id,
+                                    max_stream_data: max_sd,
+                                },
+                                None,
+                            ));
+                        }
                         return;
                     }
                     let trim = (st.rx_contiguous_offset - eff_offset) as usize;
@@ -1853,6 +2154,9 @@ impl TransportSession {
 
                 if eff_offset == st.rx_contiguous_offset {
                     let added_contig = data.len();
+                    if added_contig > 0 {
+                        st.window_refresh_left = 0;
+                    }
                     self.rx_goodput_bytes += added_contig as u64;
                     st.rx_contiguous_offset += added_contig as u64;
                     st.rx_ready.extend(&data);
@@ -1956,17 +2260,20 @@ impl TransportSession {
             self.rx_consumed_stream_bytes += take as u64;
             self.rx_drain_window_bytes += take as u64;
             st.rx_app_consumed_offset += take as u64;
-            let active_win = if st.rx_app_consumed_offset >= self.per_stream_window_bytes
-                && st.rx_ready.is_empty()
-            {
-                self.per_stream_window_bytes.max(8 * 1024 * 1024)
-            } else {
-                self.per_stream_window_bytes
-            };
-            let new_max = st.rx_app_consumed_offset + active_win;
-            let step_thresh = (self.per_stream_window_bytes / 8).clamp(32_768, 196_608);
+            let max_rx_buf =
+                (self.quota.max_bytes() * 7 / 4).clamp(524_288, MAX_STREAM_RWND_BYTES as usize);
+            let free_session_buf = max_rx_buf.saturating_sub(self.rx_buffered_stream_bytes);
+            let bounded_stream_win = self
+                .per_stream_window_bytes
+                .min((max_rx_buf / 2) as u64)
+                .min((free_session_buf as u64).saturating_add(262_144))
+                .max(262_144);
+            let new_max = st.rx_app_consumed_offset + bounded_stream_win;
+            let step_thresh = (bounded_stream_win / 8).clamp(32_768, 196_608);
             if new_max >= st.advertised_max_stream_data + step_thresh {
                 st.advertised_max_stream_data = new_max;
+                st.last_window_announce_us = 0;
+                st.window_refresh_left = 4;
                 grant_to_send = Some(new_max);
             }
             st.rx_sync_dirty = true;
@@ -1995,6 +2302,36 @@ impl TransportSession {
     }
 
     fn poll_emit_stream_sync(&mut self, now_us: u64) {
+        {
+            let mut refresh_grants = Vec::new();
+            for (&sid, st) in &mut self.streams {
+                if st.window_refresh_left > 0
+                    && !st.fin_delivered
+                    && st.fin_offset.is_none()
+                    && st.rx_ready.is_empty()
+                    && st.advertised_max_stream_data > st.rx_contiguous_offset + 65_536
+                {
+                    if st.last_window_announce_us == 0 {
+                        // First poll right after `recv_stream_data` queued initial grant: stamp real `now_us`
+                        st.last_window_announce_us = now_us;
+                    } else if now_us.saturating_sub(st.last_window_announce_us) >= 250_000 {
+                        st.last_window_announce_us = now_us;
+                        st.window_refresh_left -= 1;
+                        refresh_grants.push((sid, st.advertised_max_stream_data));
+                    }
+                }
+            }
+            for (sid, max_sd) in refresh_grants {
+                self.pending_control_frames.push_back((
+                    None,
+                    Frame::StreamWindow {
+                        stream_id: sid,
+                        max_stream_data: max_sd,
+                    },
+                    None,
+                ));
+            }
+        }
         if self.rx_drain_window_start_us == 0 {
             self.rx_drain_window_start_us = now_us;
         } else {
@@ -2032,7 +2369,8 @@ impl TransportSession {
             || has_mature_gap
             || (self.rx_measured_wire_rate_bps > 0
                 && age_since_sync >= 14_000
-                && now_us.saturating_sub(self.largest_rx_pkt_ts_us) <= 250_000)
+                && self.last_data_activity_us > 0
+                && now_us.saturating_sub(self.last_data_activity_us) <= 120_000)
             || (self.stream_sync_needed && (ack_due || age_since_sync >= 8_000));
 
         if !should_send {
@@ -2083,6 +2421,7 @@ impl TransportSession {
     }
 
     pub fn poll_transmit(&mut self, now_us: u64) -> Result<Vec<OutboundDatagram>, TransportError> {
+        self.bbr.loss_est_for_pacing = self.fec_enc.effective_loss();
         self.bbr.refill(now_us);
         self.fec_enc.set_queue_inflated(
             self.bbr
@@ -2102,7 +2441,11 @@ impl TransportSession {
 
         let deadline_shards = self.fec_enc.poll_deadline(now_us)?;
         if !deadline_shards.is_empty() {
-            self.enqueue_fec_shards(now_us, deadline_shards);
+            let bp = self
+                .current_fec_block_path
+                .take()
+                .unwrap_or_else(|| self.multipath.select_tx_path());
+            self.enqueue_fec_shards_on_path(Some(bp), deadline_shards, false);
         }
 
         for inner in self.fec_dec.poll_recovery(now_us)? {
@@ -2115,6 +2458,52 @@ impl TransportSession {
 
         self.poll_emit_stream_sync(now_us);
         self.poll_unacked_stream_pto(now_us)?;
+        if self.ack_eliciting_in_flight_bytes > 0 {
+            let rtt_est = self.effective_session_rtt_us();
+            // 1. RFC 9002 §6.2.4 Tail-Loss PTO Probe: if all outbound data stopped and the peer's tail ACK
+            //    was lost on the wire, send 1 lightweight ack-eliciting PathProbe to elicit an immediate ACK.
+            let tail_pto_us = (rtt_est * 2 + 20_000).clamp(70_000, 320_000);
+            if self.last_ack_eliciting_tx_us > 0
+                && now_us.saturating_sub(self.last_ack_eliciting_tx_us) >= tail_pto_us
+                && self.pending_control_frames.is_empty()
+                && self.pending_bulk_datagrams() == 0
+            {
+                let pid = self.multipath.select_tx_path();
+                let h_seq = HEALTH_PROBE_FLAG | (self.next_health_seq & 0x7FFF_FFFF);
+                self.next_health_seq = self.next_health_seq.wrapping_add(1);
+                self.last_ack_eliciting_tx_us = now_us;
+                self.pending_control_frames.push_back((
+                    Some(pid),
+                    Frame::PathProbe {
+                        path_id: pid,
+                        pair_seq: h_seq,
+                        is_large: false,
+                        target_wire_size: 160,
+                        sent_ts_us: now_us,
+                    },
+                    Some(160),
+                ));
+            }
+            // 2. Bounded stale-flight expiry sweep (`>= 5 * RTT + 100 ms`): prevents `wire_bytes_in_flight`
+            //    from ever leaking if a path blackholes or a peer stops responding without higher packet numbers.
+            if now_us.saturating_sub(self.last_ledger_sweep_us) >= 50_000 {
+                self.last_ledger_sweep_us = now_us;
+                let max_flight_age_us = (rtt_est * 5 + 100_000).clamp(300_000, 1_500_000);
+                for slot in &mut self.tx_pkt_ledger {
+                    if slot.state == PktFlightState::InFlight
+                        && now_us.saturating_sub(slot.sent_us) >= max_flight_age_us
+                    {
+                        self.ack_eliciting_in_flight_bytes = self
+                            .ack_eliciting_in_flight_bytes
+                            .saturating_sub(u64::from(slot.ack_eliciting_bytes));
+                        let spid = slot.path_id;
+                        slot.state = PktFlightState::Lost;
+                        self.total_declared_lost_packets += 1;
+                        self.multipath.record_data_packet_outcome(spid, false);
+                    }
+                }
+            }
+        }
 
         if self.rx_pkts_since_ack >= 16
             || (self.rx_pkts_since_ack > 0
@@ -2126,11 +2515,7 @@ impl TransportSession {
                 .min(u64::from(u32::MAX)) as u32;
             let obs_permille = self.fec_dec.observed_wire_loss_permille();
             let bitmap64 = self.crypto.recent_ack_bitmap_64();
-            let bbr_delivered = if self.fec_dec.total_fec_recovered_bytes > 0 {
-                self.rx_wire_bytes + self.fec_dec.total_fec_recovered_bytes
-            } else {
-                self.rx_wire_bytes
-            };
+            let bbr_delivered = self.rx_wire_bytes;
             self.pending_control_frames.push_back((
                 Some(active_path),
                 Frame::Ack {
@@ -2143,10 +2528,13 @@ impl TransportSession {
                 },
                 None,
             ));
-            let need_sack_ranges = self.multipath.active_rtt_spread_us() < 8_000
-                || self.streams.values().any(|s| !s.rx_ooo.is_empty());
-            if need_sack_ranges {
-                let ranges = self.crypto.recent_ack_ranges(16, 256);
+            {
+                let scan_depth = if self.multipath.active_rtt_spread_us() >= 8_000 {
+                    1024
+                } else {
+                    256
+                };
+                let ranges = self.crypto.recent_ack_ranges(24, scan_depth);
                 if ranges.len() >= 2 {
                     self.total_ack_range_frames += 1;
                     self.pending_control_frames.push_back((
@@ -2166,15 +2554,31 @@ impl TransportSession {
             self.last_ack_sent_us = now_us;
         }
 
-        if self.cfg.enable_sizing_probes {
+        let is_data_active = self.last_data_activity_us > 0
+            && now_us.saturating_sub(self.last_data_activity_us) <= 800_000;
+        if self.cfg.enable_sizing_probes && (is_data_active || now_us <= 1_200_000) {
             let probe_path = self.multipath.select_tx_path();
             for (pf, target_wire) in self.sizing.poll_interleaved_probes(now_us, probe_path) {
                 self.pending_control_frames
                     .push_back((Some(probe_path), pf, Some(target_wire)));
             }
+        }
 
+        let any_unprobed_path = self
+            .multipath
+            .paths()
+            .iter()
+            .any(|p| p.acked_packets == 0 && p.lost_probes < 3);
+        if self.cfg.enable_sizing_probes {
+            let health_interval_us = if any_unprobed_path {
+                180_000
+            } else if is_data_active {
+                250_000
+            } else {
+                5_000_000
+            };
             if self.last_health_probe_us == 0
-                || now_us.saturating_sub(self.last_health_probe_us) >= 120_000
+                || now_us.saturating_sub(self.last_health_probe_us) >= health_interval_us
             {
                 self.last_health_probe_us = now_us;
                 let total = self.multipath.total_paths();
@@ -2207,7 +2611,7 @@ impl TransportSession {
         while let Some((gpath, gplain)) = self.outbound_priority_queue.pop_front() {
             let wire = self.crypto.seal_packet_for_path(now_us, gpath, &gplain);
             let pseq = self.crypto.last_sealed_packet_num();
-            self.record_tx_wire_seq(now_us, pseq, wire.len());
+            self.record_tx_wire_seq(now_us, gpath, pseq, wire.len(), true);
             let _ = self.multipath.record_tx_wire_bytes(gpath, wire.len());
             self.bbr.consume(wire.len());
             ready.push(OutboundDatagram {
@@ -2221,6 +2625,7 @@ impl TransportSession {
         while let Some((opt_path, frame, opt_target_wire)) = self.pending_control_frames.pop_front()
         {
             let path_id = opt_path.unwrap_or_else(|| self.multipath.select_tx_path());
+            let mut pkt_ack_eliciting = is_frame_ack_eliciting(&frame);
             self.tx_plain_scratch.clear();
             frame.encode_into(&mut self.tx_plain_scratch);
 
@@ -2237,6 +2642,9 @@ impl TransportSession {
                         && self.tx_plain_scratch.len() + 64 <= max_coal_plain
                     {
                         if let Some((_, nf, _)) = self.pending_control_frames.pop_front() {
+                            if is_frame_ack_eliciting(&nf) {
+                                pkt_ack_eliciting = true;
+                            }
                             nf.encode_into(&mut self.tx_plain_scratch);
                             self.total_coalesced_control_frames += 1;
                         }
@@ -2250,7 +2658,7 @@ impl TransportSession {
                 .crypto
                 .seal_packet_for_path(now_us, path_id, &self.tx_plain_scratch);
             let pseq = self.crypto.last_sealed_packet_num();
-            self.record_tx_wire_seq(now_us, pseq, wire.len());
+            self.record_tx_wire_seq(now_us, path_id, pseq, wire.len(), pkt_ack_eliciting);
             let _ = self.multipath.record_tx_wire_bytes(path_id, wire.len());
             ready.push(OutboundDatagram {
                 path_id,
@@ -2340,7 +2748,7 @@ impl TransportSession {
                     }
                 }
             }
-            self.record_tx_wire_seq(now_us, pseq, wire.len());
+            self.record_tx_wire_seq(now_us, path_id, pseq, wire.len(), true);
             let _ = self.multipath.record_tx_wire_bytes(path_id, wire.len());
             self.bbr.consume(wire.len());
             ready.push(OutboundDatagram {

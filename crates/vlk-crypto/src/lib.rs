@@ -77,9 +77,16 @@ impl CipherKind {
             target_feature = "aes"
         ))]
         {
-            return Self::Aes256Gcm;
+            Self::Aes256Gcm
         }
-        Self::ChaCha20Poly1305
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            not(all(aes_armv8, polyval_armv8)),
+            target_feature = "aes"
+        )))]
+        {
+            Self::ChaCha20Poly1305
+        }
     }
 }
 

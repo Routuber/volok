@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-//! **Волок Сервер (`volok-server v0.5.0`)** — Multi-Core CID-Sharded Session Data-Plane,
-//! Adaptive ACK-Clocked `StreamSync` Flow Control (zero hardcoded rate caps, zero evicted-history freezes),
+//! **Волок Сервер (`volok-server v0.5.1`)** — Multi-Core CID-Sharded Session Data-Plane,
+//! Adaptive ACK-Clocked `StreamWindow` + `StreamSync` Flow Control (bounded per-stream headroom, zero evicted-history freezes),
 //! Lossless Bidirectional Downlink/Uplink TCP Proxy Backpressure, Zero-Wait `0.00 ms` UDP Gaming Fast-Lane,
 //! and Port-Range Multi-Relay Cascade Fan-In Termination.
 //!
@@ -36,7 +36,7 @@ use vlk_wire::{HandshakeEnvelope, ShortHeader, TcpRecordFramer, WireProfile};
 #[command(
     name = "volok-server",
     version,
-    about = "Волок (Volok v0.5.0) Multi-Core Sharded Wire-Framing + UDP Gaming + Split-TCP Server — Routuber.org"
+    about = "Волок (Volok v0.5.1) Multi-Core Sharded Wire-Framing + UDP Gaming + Split-TCP Server — Routuber.org"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -124,7 +124,7 @@ struct DownlinkChunk {
 }
 
 struct OutboundRelayHandle {
-    to_remote_tx: mpsc::Sender<Vec<u8>>,
+    to_remote_tx: Option<mpsc::Sender<Vec<u8>>>,
     from_remote_rx: mpsc::Receiver<DownlinkChunk>,
     pending_downlink: VecDeque<DownlinkChunk>,
     pending_uplink: VecDeque<Vec<u8>>,
@@ -227,7 +227,11 @@ impl TenantSession {
         let mut finished_streams = Vec::new();
         for (&stream_id, relay) in &mut self.relays {
             while let Some(front) = relay.pending_uplink.pop_front() {
-                match relay.to_remote_tx.try_send(front) {
+                let Some(ref tx) = relay.to_remote_tx else {
+                    relay.pending_uplink.clear();
+                    break;
+                };
+                match tx.try_send(front) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(returned)) => {
                         relay.pending_uplink.push_front(returned);
@@ -235,16 +239,18 @@ impl TenantSession {
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         relay.pending_uplink.clear();
-                        finished_streams.push(stream_id);
+                        relay.to_remote_tx = None;
                         break;
                     }
                 }
             }
-            if relay.uplink_fin_received
-                && relay.pending_uplink.is_empty()
-                && relay.downlink_fin_sent
-            {
-                finished_streams.push(stream_id);
+            if relay.uplink_fin_received && relay.pending_uplink.is_empty() {
+                // Drop `to_remote_tx` immediately so the upstream writer task calls `w_half.shutdown()` (TCP Half-Close!)
+                // while keeping `from_remote_rx` open for downlink response streaming!
+                relay.to_remote_tx = None;
+                if relay.downlink_fin_sent {
+                    finished_streams.push(stream_id);
+                }
             }
         }
         for sid in finished_streams {
@@ -312,7 +318,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Keygen => {
             let kp = StaticKeypair::generate()?;
-            println!("# Волок (Volok v0.5.0) X25519 Noise_IK Identity — https://routuber.org");
+            println!("# Волок (Volok v0.5.1) X25519 Noise_IK Identity — https://routuber.org");
             println!("private_key_hex = \"{}\"", encode_hex_32(&kp.private));
             println!("public_key_hex  = \"{}\"", encode_hex_32(&kp.public));
         }
@@ -323,7 +329,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..ServerConfig::default()
             };
             println!(
-                "# Волок (Volok v0.5.0) Multi-Core Sharded Server Configuration (Apache-2.0 — Routuber.org)\n# Server Public Key: {}\n{}",
+                "# Волок (Volok v0.5.1) Multi-Core Sharded Server Configuration (Apache-2.0 — Routuber.org)\n# Server Public Key: {}\n{}",
                 encode_hex_32(&kp.public),
                 toml::to_string_pretty(&cfg)?
             );
@@ -392,7 +398,8 @@ fn detect_wire_profile(pkt: &[u8]) -> WireProfile {
 }
 
 /// Spawns a dedicated OS UDP receiver thread that sleeps in kernel `libc::poll` when idle
-/// and directly routes established `9B ShortHeader` packets by `path_cid` across the `W` CPU worker shards!
+/// and inspects `RX_ARENA` in-place via `recv_batch_in_place` to route established `9B ShortHeader`
+/// packets by `path_cid` across the `W` CPU worker shards without allocating for dropped scanner noise!
 fn spawn_udp_ingress_dispatcher(
     sockets: Vec<BatchUdpSocket>,
     cid_table: CidRouteTable,
@@ -416,15 +423,8 @@ fn spawn_udp_ingress_dispatcher(
                     let mut got_any = false;
                     let mut handshakes: Vec<(usize, SocketAddr, Vec<u8>)> = Vec::new();
                     for (sock_idx, sock) in sockets.iter().enumerate() {
-                        let Ok(pkts) = sock.recv_batch(64) else {
-                            continue;
-                        };
-                        if pkts.is_empty() {
-                            continue;
-                        }
-                        got_any = true;
-                        for (src_addr, pkt) in pkts {
-                            if let Ok(path_cid) = ShortHeader::peek_path_cid(&pkt) {
+                        let Ok(got) = sock.recv_batch_in_place(64, |src_addr, pkt| {
+                            if let Ok(path_cid) = ShortHeader::peek_path_cid(pkt) {
                                 let route = cid_table
                                     .read()
                                     .ok()
@@ -436,14 +436,20 @@ fn spawn_udp_ingress_dispatcher(
                                             exact_pid,
                                             sock_idx,
                                             src_addr,
-                                            datagram: pkt,
+                                            datagram: pkt.to_vec(),
                                         },
                                     );
-                                    continue;
+                                    return;
                                 }
                             }
-                            // Non-short-header or unknown CID -> forward to handshake/cookie guard
-                            handshakes.push((sock_idx, src_addr, pkt));
+                            if pkt.len() >= 48 {
+                                handshakes.push((sock_idx, src_addr, pkt.to_vec()));
+                            }
+                        }) else {
+                            continue;
+                        };
+                        if got > 0 {
+                            got_any = true;
                         }
                     }
                     if !handshakes.is_empty() {
@@ -616,7 +622,7 @@ async fn run_session_worker_shard(
             for stream_id in tracked_streams {
                 loop {
                     // Pause draining `recv_stream_data` if this stream's outbound TCP buffer has >= 8 pending chunks,
-                    // naturally holding back `StreamSync` window credit to the client instead of dropping bytes!
+                    // naturally holding back `StreamWindow` credit to the client instead of dropping bytes!
                     let uplink_congested = ts
                         .relays
                         .get(&stream_id)
@@ -635,14 +641,15 @@ async fn run_session_worker_shard(
                     if let Some(relay) = ts.relays.get_mut(&stream_id) {
                         if !chunk.is_empty() {
                             if relay.pending_uplink.is_empty() {
-                                match relay.to_remote_tx.try_send(chunk) {
-                                    Ok(()) => {}
-                                    Err(mpsc::error::TrySendError::Full(rem)) => {
-                                        relay.pending_uplink.push_back(rem);
-                                    }
-                                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                                        ts.relays.remove(&stream_id);
-                                        break;
+                                if let Some(ref tx) = relay.to_remote_tx {
+                                    match tx.try_send(chunk) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Full(rem)) => {
+                                            relay.pending_uplink.push_back(rem);
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            relay.to_remote_tx = None;
+                                        }
                                     }
                                 }
                             } else {
@@ -653,7 +660,10 @@ async fn run_session_worker_shard(
                             if let Some(r) = ts.relays.get_mut(&stream_id) {
                                 r.uplink_fin_received = true;
                                 if r.pending_uplink.is_empty() {
-                                    ts.relays.remove(&stream_id);
+                                    r.to_remote_tx = None;
+                                    if r.downlink_fin_sent {
+                                        ts.relays.remove(&stream_id);
+                                    }
                                 }
                             }
                             break;
@@ -723,10 +733,16 @@ async fn run_session_worker_shard(
                                         .await;
                                 }
                             });
+                            let opt_u_tx = if fin && pending_uplink.is_empty() {
+                                drop(u_tx);
+                                None
+                            } else {
+                                Some(u_tx)
+                            };
                             ts.relays.insert(
                                 stream_id,
                                 OutboundRelayHandle {
-                                    to_remote_tx: u_tx,
+                                    to_remote_tx: opt_u_tx,
                                     from_remote_rx: d_rx,
                                     pending_downlink: VecDeque::new(),
                                     pending_uplink,

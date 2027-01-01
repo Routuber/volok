@@ -108,6 +108,7 @@ pub struct MultipathScheduler {
     mode: MultipathMode,
     path_queued_bytes: Vec<u64>,
     last_queue_decay_us: u64,
+    pinned_streams: BTreeMap<u32, (u8, u64)>,
     active_k: usize,
     rr_cursor: usize,
     server_port_span: u16,
@@ -137,6 +138,7 @@ impl MultipathScheduler {
             mode: MultipathMode::AdaptiveStriping,
             path_queued_bytes: vec![0u64; total_n],
             last_queue_decay_us: 0,
+            pinned_streams: BTreeMap::new(),
             active_k: k,
             rr_cursor: 0,
             server_port_span: 1,
@@ -253,6 +255,20 @@ impl MultipathScheduler {
         self.mode = mode;
     }
 
+    /// Updates per-path `loss_ewma` directly from settled data-plane packet outcomes (`Acked` vs `Lost`),
+    /// enabling sub-RTT failover away from degraded relays even when small 160B probes pass!
+    #[inline]
+    pub fn record_data_packet_outcome(&mut self, path_id: u8, delivered: bool) {
+        if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == path_id) {
+            if delivered {
+                p.acked_packets += 1;
+                p.loss_ewma *= 0.985;
+            } else {
+                p.loss_ewma = (p.loss_ewma * 0.975 + 0.025).min(1.0);
+            }
+        }
+    }
+
     /// Returns the observed EWMA packet loss `[0.0 .. 1.0]` for a specific `path_id`,
     /// allowing `TransportSession` to make per-path FEC vs direct-STREAM decisions!
     #[inline]
@@ -289,7 +305,29 @@ impl MultipathScheduler {
         }
     }
 
-    /// Selects the optimal transmit path for `stream_id` (`None` = control / non-stream packet)
+    /// Removes a closed `stream_id`'s pinned path assignment from the `FlowBalanced` table.
+    #[inline]
+    pub fn unpin_stream(&mut self, stream_id: u32) {
+        self.pinned_streams.remove(&stream_id);
+    }
+
+    /// Invalidates all `FlowBalanced` stream bindings pointing to `path_id` (e.g. on relay re-home or path failure).
+    pub fn invalidate_path_pins(&mut self, path_id: u8) {
+        self.pinned_streams
+            .retain(|_, &mut (pid, _)| pid != path_id);
+    }
+
+    #[inline]
+    fn is_path_pin_healthy(&self, path_id: u8) -> bool {
+        self.paths.iter().any(|p| {
+            p.path_id == path_id
+                && p.role == PathRole::Active
+                && p.loss_ewma < 0.25
+                && p.consecutive_probe_losses < 3
+        })
+    }
+
+    /// Selects the optimal transmit path for `stream_id` (`None` = control / block packet)
     /// under the configured `MultipathMode`, accounting `est_pkt_bytes` into the chosen path's arrival-time queue.
     pub fn select_tx_path_for_stream(
         &mut self,
@@ -319,15 +357,46 @@ impl MultipathScheduler {
             }
             MultipathMode::FlowBalanced => {
                 let Some(sid) = stream_id else {
-                    return self.select_sticky_best_gaming_path();
+                    let pid = self.select_sticky_best_gaming_path();
+                    if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == pid) {
+                        p.tx_packets += 1;
+                    }
+                    return pid;
                 };
-                // Deterministic inverse-RTT weighted bucket hash per `stream_id`:
-                // keeps 100% of a TCP stream's packets on ONE healthy relay (0 reordering!),
-                // while distributing distinct TCP connections proportionally to path quality!
+                // 1. Check persistent stream binding first so RTT fluctuations NEVER reshuffle live TCP flows!
+                if let Some(&(existing_pid, _)) = self.pinned_streams.get(&sid) {
+                    if self.is_path_pin_healthy(existing_pid) {
+                        self.pinned_streams.insert(sid, (existing_pid, now_us));
+                        if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == existing_pid) {
+                            p.tx_packets += 1;
+                        }
+                        if let Some(q) = self.path_queued_bytes.get_mut(existing_pid as usize) {
+                            *q = q.saturating_add(est_pkt_bytes as u64);
+                        }
+                        return existing_pid;
+                    }
+                    self.pinned_streams.remove(&sid);
+                }
+
+                // 2. Evict oldest idle bindings if table exceeds 4,096 concurrent tracked flows
+                if self.pinned_streams.len() >= 4096 {
+                    let cutoff = now_us.saturating_sub(60_000_000);
+                    self.pinned_streams.retain(|_, &mut (_, ts)| ts >= cutoff);
+                    if self.pinned_streams.len() >= 4096 {
+                        if let Some(&first_k) = self.pinned_streams.keys().next() {
+                            self.pinned_streams.remove(&first_k);
+                        }
+                    }
+                }
+
+                // 3. Assign new (or failed-over) stream weighted by current path quality (`health_weight`)
                 let mut healthy: Vec<(u8, u64)> = Vec::with_capacity(self.paths.len());
                 let mut total_weight = 0u64;
                 for p in &self.paths {
-                    if p.role == PathRole::Active && p.loss_ewma < 0.25 {
+                    if p.role == PathRole::Active
+                        && p.loss_ewma < 0.25
+                        && p.consecutive_probe_losses < 3
+                    {
                         let w = ((1_000_000.0 * (1.0 - p.loss_ewma))
                             / (p.srtt_us.max(1_000) as f64))
                             .clamp(1.0, 10_000.0) as u64;
@@ -343,24 +412,35 @@ impl MultipathScheduler {
                     .iter()
                     .find(|&&(_, cum_w)| hash < cum_w)
                     .map_or(healthy[0].0, |&(pid, _)| pid);
+                self.pinned_streams.insert(sid, (chosen_pid, now_us));
                 if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == chosen_pid) {
                     p.tx_packets += 1;
+                }
+                if let Some(q) = self.path_queued_bytes.get_mut(chosen_pid as usize) {
+                    *q = q.saturating_add(est_pkt_bytes as u64);
                 }
                 chosen_pid
             }
             MultipathMode::AdaptiveStriping => {
-                // Earliest-Arrival-Time (`ETT`) scheduler:
-                // Predicts arrival time `ETT_us = owd_us + queue_delay_us + loss_penalty_us` for each healthy relay.
-                // When the fastest relay (e.g. 30 ms) is not saturated, 100% of packets stay on the 30 ms relay
-                // (`0` reordering, `0` wasted repairs!). Only when queue buildup on the 30 ms relay exceeds
-                // the latency gap to a 60 ms relay does traffic spill onto the secondary relay!
-                let active_cnt = self
+                // Cold-start & shared-bottleneck safe Earliest-Arrival-Time (`ETT`) scheduler:
+                // 1) Before active paths have completed their first real RTT probe (`acked_packets == 0`),
+                //    pin traffic to the primary healthy path instead of spraying across unmeasured relays.
+                // 2) Once RTTs are measured, balance across fast-tier paths (`srtt <= min_healthy_srtt + 8 ms`),
+                //    spilling onto slower (`+15..30 ms`) relays ONLY if the fast tier degrades (`loss_ewma >= 0.03`
+                //    or `consecutive_probe_losses >= 1`). This prevents single-stream packet reordering and TBF
+                //    repair storms when fast and slow relays share a common downstream bottleneck!
+
+                let min_fast_srtt = self
                     .paths
                     .iter()
-                    .filter(|p| p.role == PathRole::Active && p.loss_ewma < 0.35)
-                    .count()
-                    .max(1) as u64;
-                let _ = active_cnt;
+                    .filter(|p| {
+                        p.role == PathRole::Active
+                            && p.loss_ewma < 0.03
+                            && p.consecutive_probe_losses == 0
+                    })
+                    .map(|p| p.srtt_us)
+                    .min();
+                let fast_srtt_ceiling = min_fast_srtt.map(|m| m.saturating_add(8_000));
                 let per_path_bw = total_btl_bw_bps.max(2_500_000);
 
                 let mut best_idx: Option<usize> = None;
@@ -368,6 +448,11 @@ impl MultipathScheduler {
                 for (idx, p) in self.paths.iter().enumerate() {
                     if p.role != PathRole::Active || p.loss_ewma >= 0.38 {
                         continue;
+                    }
+                    if let Some(ceil_us) = fast_srtt_ceiling {
+                        if p.srtt_us > ceil_us {
+                            continue;
+                        }
                     }
                     let owd_us = p.srtt_us / 2;
                     let q_bytes = self.path_queued_bytes.get(idx).copied().unwrap_or(0);
@@ -390,20 +475,30 @@ impl MultipathScheduler {
                     }
                     return self.paths[chosen].path_id;
                 }
-                self.select_tx_path_wrr()
+                let pid = self.select_sticky_best_gaming_path();
+                if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == pid) {
+                    p.tx_packets += 1;
+                }
+                pid
             }
         }
     }
 
+    /// Mode-aware fallback path selector for control frames and non-stream blocks:
+    /// respects `SingleBestPath`, `FlowBalanced`, and `AdaptiveStriping` instead of blindly invoking WRR!
     pub fn select_tx_path(&mut self) -> u8 {
-        if self.mode == MultipathMode::SingleBestPath {
-            let pid = self.select_sticky_best_gaming_path();
-            if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == pid) {
-                p.tx_packets += 1;
+        match self.mode {
+            MultipathMode::WeightedRoundRobin => self.select_tx_path_wrr(),
+            MultipathMode::SingleBestPath
+            | MultipathMode::FlowBalanced
+            | MultipathMode::AdaptiveStriping => {
+                let pid = self.select_sticky_best_gaming_path();
+                if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == pid) {
+                    p.tx_packets += 1;
+                }
+                pid
             }
-            return pid;
         }
-        self.select_tx_path_wrr()
     }
 
     pub fn select_tx_path_wrr(&mut self) -> u8 {
@@ -503,7 +598,6 @@ impl MultipathScheduler {
                     && cur.loss_ewma < 0.08
                     && cur.consecutive_probe_losses < 2;
                 if cur_healthy {
-                    // Anti-flap hysteresis: switch only if challenger is materially faster (>= 5ms & >= 15% lower cost)
                     let cur_cost = Self::gaming_quality_cost(cur);
                     let materially_faster = best_id != cur_id
                         && best_loss < 0.05
@@ -567,7 +661,17 @@ impl MultipathScheduler {
             }
         }
 
-        // 3rd choice: Best remaining Active/Scout socket on single-server topologies
+        // 3rd choice: Best remaining Active socket first (up to 65% loss so 1+1 redundancy never shuts off under heavy radio loss!), then Scout fallback
+        if let Some(active_sec) = self
+            .paths
+            .iter()
+            .filter(|p| {
+                p.role == PathRole::Active && p.path_id != primary_path && p.loss_ewma < 0.30
+            })
+            .min_by(|a, b| Self::gaming_quality_cost(a).total_cmp(&Self::gaming_quality_cost(b)))
+        {
+            return Some(active_sec.path_id);
+        }
         self.paths
             .iter()
             .filter(|p| p.path_id != primary_path && p.loss_ewma < 0.30)
@@ -594,7 +698,7 @@ impl MultipathScheduler {
                     .filter(|p| {
                         p.path_id != primary_path
                             && p.path_id != secondary_path
-                            && p.loss_ewma < 0.35
+                            && p.loss_ewma < 0.30
                     })
                     .min_by(|a, b| {
                         Self::gaming_quality_cost(a).total_cmp(&Self::gaming_quality_cost(b))
@@ -1440,5 +1544,52 @@ mod tests {
         sched.on_path_probe_timeout(0);
         sched.on_path_probe_timeout(0);
         assert!(sched.sni_rotations >= 1);
+    }
+
+    #[test]
+    fn flow_balanced_preserves_existing_stream_pins_across_rtt_drift_and_migrates_only_on_failure()
+    {
+        let mut m = MultipathScheduler::new(3);
+        m.set_mode(MultipathMode::FlowBalanced);
+        let mut previous: Option<Vec<u8>> = None;
+        for tick in 0..10u64 {
+            for (i, us) in [60_000 + tick * 2_000, 60_000, 65_000, 120_000]
+                .into_iter()
+                .enumerate()
+            {
+                m.record_rtt_and_ack(i as u8, us, 0.0);
+            }
+            let selected: Vec<u8> = (1..=31u32)
+                .step_by(2)
+                .map(|sid| {
+                    m.select_tx_path_for_stream(120_000 * (tick + 1), Some(sid), 1200, 12_500_000)
+                })
+                .collect();
+            if let Some(ref prev) = previous {
+                let changed = prev.iter().zip(&selected).filter(|(a, b)| a != b).count();
+                assert_eq!(
+                    changed, 0,
+                    "Healthy RTT drift on tick {tick} must move 0 existing streams, moved {changed}"
+                );
+            }
+            previous = Some(selected);
+        }
+
+        // Now mark Path 0 degraded (3 consecutive probe losses) -> ONLY Path 0 streams migrate to surviving paths 1/2!
+        let before_fail = previous.unwrap();
+        for _ in 0..3 {
+            m.record_path_loss(0, true, None);
+        }
+        let after_fail: Vec<u8> = (1..=31u32)
+            .step_by(2)
+            .map(|sid| m.select_tx_path_for_stream(2_000_000, Some(sid), 1200, 12_500_000))
+            .collect();
+        for (&old_p, &new_p) in before_fail.iter().zip(&after_fail) {
+            if old_p == 0 {
+                assert_ne!(new_p, 0, "Flows on failed Path 0 must migrate away");
+            } else {
+                assert_eq!(new_p, old_p, "Flows on healthy Paths 1/2 must stay pinned");
+            }
+        }
     }
 }
