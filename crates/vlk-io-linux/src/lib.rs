@@ -333,27 +333,118 @@ impl BatchUdpSocket {
     pub fn bind(addr: SocketAddr, socket_buf_bytes: usize) -> Result<Self, IoLinuxError> {
         let sock = UdpSocket::bind(addr)?;
         sock.set_nonblocking(true)?;
-        let fd = sock.as_raw_fd();
+        let s = Self { inner: sock };
+        s.configure_socket_buffers(socket_buf_bytes);
+        Ok(s)
+    }
+
+    /// Requests full `socket_buf_bytes` headroom via `SO_RCVBUFFORCE` / `SO_SNDBUFFORCE` when
+    /// `CAP_NET_ADMIN` is present (e.g. OpenWrt routers with tight default `rmem_max = 212 KB`),
+    /// falling back gracefully to standard `SO_RCVBUF` / `SO_SNDBUF` when unprivileged.
+    pub fn configure_socket_buffers(&self, socket_buf_bytes: usize) {
+        let fd = self.inner.as_raw_fd();
         let requested = socket_buf_bytes.clamp(262_144, 16_777_216) as libc::c_int;
-        // SAFETY: `fd` is a valid live UDP socket descriptor owned by `sock`, and `requested`
+        // SAFETY: `fd` is a valid live UDP descriptor owned by `self.inner`, and `requested`
         // points to a properly aligned stack `c_int` of size `sizeof::<c_int>()`.
         unsafe {
-            let _ = libc::setsockopt(
+            #[cfg(target_os = "linux")]
+            let rcv_forced = libc::setsockopt(
                 fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUFFORCE,
+                (&raw const requested).cast::<libc::c_void>(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            ) == 0;
+            #[cfg(not(target_os = "linux"))]
+            let rcv_forced = false;
+
+            if !rcv_forced {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&raw const requested).cast::<libc::c_void>(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+
+            #[cfg(target_os = "linux")]
+            let snd_forced = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUFFORCE,
+                (&raw const requested).cast::<libc::c_void>(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            ) == 0;
+            #[cfg(not(target_os = "linux"))]
+            let snd_forced = false;
+
+            if !snd_forced {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&raw const requested).cast::<libc::c_void>(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+
+    /// Queries the effective kernel `SO_RCVBUF` size granted on this UDP socket.
+    pub fn effective_rcvbuf_bytes(&self) -> io::Result<usize> {
+        let mut actual: libc::c_int = 0;
+        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `self.inner` owns a live socket fd; `actual` and `len` are valid stack pointers.
+        let rc = unsafe {
+            libc::getsockopt(
+                self.inner.as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_RCVBUF,
-                (&raw const requested).cast::<libc::c_void>(),
-                size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            let _ = libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                (&raw const requested).cast::<libc::c_void>(),
-                size_of::<libc::c_int>() as libc::socklen_t,
-            );
+                (&raw mut actual).cast::<libc::c_void>(),
+                &raw mut len,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
         }
-        Ok(Self { inner: sock })
+        Ok(actual.max(0) as usize)
+    }
+
+    pub fn try_clone_batch(&self) -> io::Result<Self> {
+        Ok(Self {
+            inner: self.inner.try_clone()?,
+        })
+    }
+
+    /// Blocks efficiently inside the OS kernel (`libc::poll`) until at least one socket in `sockets`
+    /// becomes readable or `timeout_ms` elapses — eliminating 1000 Hz empty-socket polling CPU waste
+    /// while waking in microseconds when bursts arrive.
+    #[cfg(target_os = "linux")]
+    pub fn wait_readable_any(sockets: &[Self], timeout_ms: i32) -> io::Result<bool> {
+        if sockets.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms.max(1) as u64));
+            return Ok(false);
+        }
+        let mut pfds = Vec::with_capacity(sockets.len());
+        for s in sockets {
+            pfds.push(libc::pollfd {
+                fd: s.inner.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        // SAFETY: `pfds` is a contiguous live slice of valid `pollfd` descriptors owned by `sockets`
+        // for the duration of this synchronous `libc::poll` syscall.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        Ok(rc > 0)
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -418,12 +509,24 @@ impl BatchUdpSocket {
     }
 
     /// Receives up to `max_pkts` (`<= MAX_UDP_BATCH`) datagrams in a single `recvmmsg` syscall on Linux.
+    /// Reuses a per-thread receive arena so non-blocking polls (`EAGAIN`/`WouldBlock`) perform zero heap allocations.
     #[cfg(target_os = "linux")]
     pub fn recv_batch(&self, max_pkts: usize) -> io::Result<Vec<(SocketAddr, Vec<u8>)>> {
         let count = max_pkts.clamp(1, MAX_UDP_BATCH);
-        let fd = self.inner.as_raw_fd();
+        thread_local! {
+            static RX_ARENA: std::cell::RefCell<Vec<[u8; MAX_WIRE_DGRAM]>> =
+                std::cell::RefCell::new(vec![[0u8; MAX_WIRE_DGRAM]; MAX_UDP_BATCH]);
+        }
+        RX_ARENA.with_borrow_mut(|bufs| self.recv_into(&mut bufs[..count]))
+    }
 
-        let mut bufs = vec![[0u8; MAX_WIRE_DGRAM]; count];
+    #[cfg(target_os = "linux")]
+    fn recv_into(
+        &self,
+        bufs: &mut [[u8; MAX_WIRE_DGRAM]],
+    ) -> io::Result<Vec<(SocketAddr, Vec<u8>)>> {
+        let count = bufs.len();
+        let fd = self.inner.as_raw_fd();
         // SAFETY: POD C structs zero-initialized before populating valid pointers for `0..count`.
         let mut addrs: [libc::sockaddr_storage; MAX_UDP_BATCH] = unsafe { std::mem::zeroed() };
         // SAFETY: POD `iovec` array zero-initialized prior to populating `0..count`.
@@ -857,6 +960,8 @@ struct LiveUpstreamFlow {
 /// powering `volok-relay`.
 pub struct LiveCascadeRelay {
     cfg: CascadeRelayConfig,
+    downstream_auth: Option<vlk_wire::RelayAuthenticator>,
+    upstream_auth: Option<vlk_wire::RelayAuthenticator>,
     flows: HashMap<SocketAddr, LiveUpstreamFlow>,
     limiter: HandshakeRateLimiter,
     rr_next_hop: usize,
@@ -870,8 +975,18 @@ pub struct LiveCascadeRelay {
 
 impl LiveCascadeRelay {
     pub fn new(cfg: CascadeRelayConfig) -> Self {
+        let downstream_auth = cfg
+            .downstream_relay_token
+            .as_ref()
+            .map(vlk_wire::RelayAuthenticator::new);
+        let upstream_auth = cfg
+            .upstream_relay_token
+            .as_ref()
+            .map(vlk_wire::RelayAuthenticator::new);
         Self {
             cfg,
+            downstream_auth,
+            upstream_auth,
             flows: HashMap::with_capacity(256),
             limiter: HandshakeRateLimiter::new(120.0, 250.0),
             rr_next_hop: 0,
@@ -929,8 +1044,8 @@ impl LiveCascadeRelay {
             return Ok(false);
         }
 
-        let inner_payload: &[u8] = if let Some(ref d_tok) = self.cfg.downstream_relay_token {
-            let Ok(unwrapped) = vlk_wire::unwrap_relay_envelope(d_tok, wire_pkt) else {
+        let inner_payload: &[u8] = if let Some(ref d_auth) = self.downstream_auth {
+            let Ok(unwrapped) = d_auth.unwrap(wire_pkt) else {
                 self.blocked_unauthorized_probes += 1;
                 return Ok(false);
             };
@@ -975,8 +1090,8 @@ impl LiveCascadeRelay {
         self.nonce_counter = self.nonce_counter.wrapping_add(1);
         let nonce = self.nonce_counter;
         let mut upstream_buf = Vec::new();
-        let out_slice: &[u8] = if let Some(ref u_tok) = self.cfg.upstream_relay_token {
-            vlk_wire::wrap_relay_envelope(u_tok, nonce, inner_payload, &mut upstream_buf);
+        let out_slice: &[u8] = if let Some(ref u_auth) = self.upstream_auth {
+            u_auth.wrap(nonce, inner_payload, &mut upstream_buf);
             upstream_buf.as_slice()
         } else {
             inner_payload
@@ -1088,8 +1203,8 @@ impl LiveCascadeRelay {
             }
 
             for (_, up_pkt) in raw_in {
-                let inner: &[u8] = if let Some(ref u_tok) = self.cfg.upstream_relay_token {
-                    let Ok(unwrapped) = vlk_wire::unwrap_relay_envelope(u_tok, &up_pkt) else {
+                let inner: &[u8] = if let Some(ref u_auth) = self.upstream_auth {
+                    let Ok(unwrapped) = u_auth.unwrap(&up_pkt) else {
                         continue;
                     };
                     unwrapped
@@ -1097,10 +1212,10 @@ impl LiveCascadeRelay {
                     up_pkt.as_slice()
                 };
 
-                let out_pkt = if let Some(ref d_tok) = self.cfg.downstream_relay_token {
+                let out_pkt = if let Some(ref d_auth) = self.downstream_auth {
                     self.nonce_counter = self.nonce_counter.wrapping_add(1);
                     let mut w = Vec::with_capacity(inner.len() + vlk_wire::RELAY_ENVELOPE_OVERHEAD);
-                    vlk_wire::wrap_relay_envelope(d_tok, self.nonce_counter, inner, &mut w);
+                    d_auth.wrap(self.nonce_counter, inner, &mut w);
                     w
                 } else {
                     inner.to_vec()
@@ -1111,6 +1226,152 @@ impl LiveCascadeRelay {
             }
         }
         replies
+    }
+}
+
+/// Native Linux / OpenWrt Kernel TCP Transparent Listener (`TPROXY` / `REDIRECT` mode for `Volok v0.5`).
+/// Terminates LAN TCP connections directly in the Linux kernel TCP stack (`IP_TRANSPARENT` / `SO_ORIGINAL_DST`)
+/// and streams payload bytes straight into multiplexed `TransportSession` streams without virtual L3 packetization.
+pub struct KernelTcpProxy {
+    listener: TcpListener,
+    ip_transparent_active: bool,
+}
+
+impl KernelTcpProxy {
+    /// Binds a non-blocking Tokio `TcpListener` on `bind_addr`, enabling `SO_REUSEADDR` and attempting
+    /// `IP_TRANSPARENT` / `IPV6_TRANSPARENT` when `CAP_NET_ADMIN` is available (gracefully degrading to
+    /// `nftables redirect` / explicit local TCP listener mode when unprivileged).
+    pub fn bind(bind_addr: SocketAddr) -> Result<Self, IoLinuxError> {
+        let std_listener = std::net::TcpListener::bind(bind_addr)?;
+        std_listener.set_nonblocking(true)?;
+        let fd = std_listener.as_raw_fd();
+        let one: libc::c_int = 1;
+        let mut transparent_ok = false;
+        // SAFETY: `fd` is a valid live TCP listener owned by `std_listener`; `one` is an aligned `c_int`.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&raw const one).cast::<libc::c_void>(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            #[cfg(target_os = "linux")]
+            {
+                let (lvl, opt) = if bind_addr.is_ipv4() {
+                    (libc::SOL_IP, libc::IP_TRANSPARENT)
+                } else {
+                    (libc::SOL_IPV6, 75) // IPV6_TRANSPARENT = 75 on Linux
+                };
+                if libc::setsockopt(
+                    fd,
+                    lvl,
+                    opt,
+                    (&raw const one).cast::<libc::c_void>(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                ) == 0
+                {
+                    transparent_ok = true;
+                }
+            }
+        }
+        let listener = TcpListener::from_std(std_listener)?;
+        Ok(Self {
+            listener,
+            ip_transparent_active: transparent_ok,
+        })
+    }
+
+    #[inline]
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    #[inline]
+    pub fn is_ip_transparent(&self) -> bool {
+        self.ip_transparent_active
+    }
+
+    /// Accepts an incoming kernel TCP stream, configures `TCP_NODELAY`, and recovers the original
+    /// destination `(IpAddr, u16)` via `SO_ORIGINAL_DST` (for `REDIRECT`) or `stream.local_addr()` (for `TPROXY`).
+    pub async fn accept_transparent(
+        &self,
+    ) -> io::Result<(tokio::net::TcpStream, SocketAddr, SocketAddr)> {
+        let (stream, peer_addr) = self.listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let orig_dst = Self::resolve_original_dst(&stream)?;
+        Ok((stream, peer_addr, orig_dst))
+    }
+
+    /// Queries Linux netfilter `SO_ORIGINAL_DST` (`80`), falling back to `stream.local_addr()`
+    /// (which under `nftables tproxy` already equals the true intercepted WAN destination!).
+    pub fn resolve_original_dst(stream: &tokio::net::TcpStream) -> io::Result<SocketAddr> {
+        let local = stream.local_addr()?;
+        #[cfg(target_os = "linux")]
+        {
+            const SO_ORIGINAL_DST: libc::c_int = 80;
+            let fd = stream.as_raw_fd();
+            if local.is_ipv4() {
+                // SAFETY: `sockaddr_in` is a POD struct zero-initialized prior to `getsockopt`.
+                let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                // SAFETY: `fd` is a valid TCP socket and `sin` / `len` are valid stack pointers.
+                let rc = unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_IP,
+                        SO_ORIGINAL_DST,
+                        (&raw mut sin).cast::<libc::c_void>(),
+                        &raw mut len,
+                    )
+                };
+                if rc == 0 && libc::c_int::from(sin.sin_family) == libc::AF_INET {
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    let port = u16::from_be(sin.sin_port);
+                    let cand = SocketAddr::from((ip, port));
+                    if cand != local {
+                        return Ok(cand);
+                    }
+                }
+            } else {
+                // SAFETY: `sockaddr_in6` is a POD struct zero-initialized prior to `getsockopt`.
+                let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+                let mut len = size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+                // SAFETY: `fd` is a valid IPv6 TCP socket and `sin6` / `len` are valid stack pointers.
+                let rc = unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_IPV6,
+                        SO_ORIGINAL_DST,
+                        (&raw mut sin6).cast::<libc::c_void>(),
+                        &raw mut len,
+                    )
+                };
+                if rc == 0 && libc::c_int::from(sin6.sin6_family) == libc::AF_INET6 {
+                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                    let port = u16::from_be(sin6.sin6_port);
+                    let cand = SocketAddr::from((ip, port));
+                    if cand != local {
+                        return Ok(cand);
+                    }
+                }
+            }
+        }
+        Ok(local)
+    }
+
+    /// Renders ready-to-apply OpenWrt / Linux `nftables` `TPROXY` rules (`fw4` compatible)
+    /// steering LAN TCP traffic directly into `volok-client`'s kernel TCP socket while keeping
+    /// `tun-volok0` available for universal L3 and low-latency UDP traffic.
+    pub fn render_openwrt_tproxy_nftables(
+        listen_port: u16,
+        lan_if: &str,
+        tproxy_fwmark: u32,
+        tproxy_table: u32,
+    ) -> String {
+        format!(
+            "# OpenWrt fw4 / Linux nftables Kernel TCP TPROXY configuration for Volok v0.5 (Routuber.org)\n             ip rule add fwmark 0x{tproxy_fwmark:x} lookup {tproxy_table} priority 95\n             ip route replace local 0.0.0.0/0 dev lo table {tproxy_table}\n             nft add table inet volok_tproxy\n             nft 'add chain inet volok_tproxy prerouting {{ type filter hook prerouting priority mangle; policy accept; }}'\n             nft 'add rule inet volok_tproxy prerouting iifname \"{lan_if}\" ip daddr {{ 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }} return'\n             nft 'add rule inet volok_tproxy prerouting iifname \"{lan_if}\" meta l4proto tcp tproxy to :{listen_port} meta mark set 0x{tproxy_fwmark:x} accept'"
+        )
     }
 }
 

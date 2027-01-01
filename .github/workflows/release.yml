@@ -18,14 +18,19 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os_pkg: ""
+            linker: ""
             profile: release
+            rustflags: ""
           - target: x86_64-unknown-linux-musl
             os_pkg: "musl-tools"
+            linker: ""
             profile: openwrt
+            rustflags: ""
           - target: aarch64-unknown-linux-musl
             os_pkg: "musl-tools gcc-aarch64-linux-gnu"
             linker: "aarch64-linux-gnu-gcc"
             profile: openwrt
+            rustflags: "-C target-feature=+aes --cfg aes_armv8 --cfg polyval_armv8"
 
     steps:
       - uses: actions/checkout@v4
@@ -40,8 +45,11 @@ jobs:
 
       - name: Build volok-client, volok-relay, volok-server
         env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.linker || '' }}
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: |
+          if [ -n "${{ matrix.linker }}" ]; then
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="${{ matrix.linker }}"
+          fi
           cargo build --profile ${{ matrix.profile }} --target ${{ matrix.target }} --bins
           STAGE="volok-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "$STAGE/deploy"

@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "Apache-2.0"
 homepage = "https://routuber.org"
@@ -30,6 +30,7 @@ unsafe_op_in_unsafe_fn = "deny"
 rust_2018_idioms = { level = "deny", priority = -1 }
 unreachable_pub = "warn"
 unused_qualifications = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aes_armv8)', 'cfg(polyval_armv8)'] }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

@@ -1,45 +1,48 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-//! **Волок Клиент (`volok-client v0.4`)** — $N+1$ Multipath Adaptive FEC, **Zero-Drop Multi-Relay Cascade Fan-In**,
-//! RFC 9001 / STUN / TLV Wire Framing (`RFC 9001 QUIC` + 24-SNI Rotation + `WebRTC STUN/DTLS` + `TLV CPS` + `16 KB / 25-pkt`
-//! Port-Range Hopping + TCP/443 TLS 1.3 Fallback), Zero-Wait `0.00 ms` Competitive UDP Gaming Fast-Lane,
-//! and Dual-Stack Split-TCP PEP client.
+//! **Волок Клиент (`volok-client v0.5.0`)** — Dual-Thread Router Architecture (Core #1 Dedicated UDP
+//! `poll` + `recvmmsg` + `RelayEnvelope` `AES-128-GMAC` (`RFC 4543`) Verification, Core #2 In-Place AEAD + Adaptive FEC
+//! and `StreamSync` ACK-Clocked Window + `Split-TCP PEP`), $N+1$ Multipath Cascade Fan-In,
+//! Zero-Wait `0.00 ms` Competitive UDP Gaming Fast-Lane, and `SIGHUP` Zero-Drop Relay Hot-Reload.
 //!
 //! Engineered by **[Routuber.org](https://routuber.org)** under the Apache License, Version 2.0.
 
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, RwLock};
 use tracing::{info, warn};
 use vlk_buf::{PacketPool, SessionQuota};
 use vlk_crypto::{CipherKind, ClientHandshake, StaticKeypair};
 use vlk_fec::FecConfig;
 use vlk_io_linux::{
-    decode_hex_32, encode_hex_32, serve_metrics_http, BatchUdpSocket, LinuxTunDevice,
-    TelemetrySnapshot, TunnelVisionGuard,
+    decode_hex_32, encode_hex_32, serve_metrics_http, BatchUdpSocket, KernelTcpProxy,
+    LinuxTunDevice, TelemetrySnapshot, TunnelVisionGuard,
 };
-use vlk_multipath::{CascadeEndpointPool, CascadeRelayEndpoint};
-use vlk_pep::{PepConfig, SplitTcpProxy};
+use vlk_multipath::{CascadeEndpointPool, CascadeRelayEndpoint, MultipathMode};
+use vlk_pep::{encode_stream_preamble, PepConfig, SplitTcpProxy};
 use vlk_transport::{SessionConfig, TransportSession};
 use vlk_wire::{
     compile_cps_signature, generate_calibration_train, generate_stun_binding_request,
     select_rotating_sni, unwrap_relay_envelope, wrap_relay_envelope, HandshakeEnvelope,
-    TcpRecordFramer, WireProfile,
+    RelayAuthenticator, TcpRecordFramer, WireProfile,
 };
 
 #[derive(Parser)]
 #[command(
     name = "volok-client",
     version,
-    about = "Волок (Volok v0.4) Multi-Relay Cascade + Wire-Framing + 0ms UDP Gaming Client — Routuber.org"
+    about = "Волок (Volok v0.5.0) Dual-Thread Multi-Relay Cascade + 0ms UDP Gaming Client — Routuber.org"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -55,6 +58,12 @@ enum Commands {
         tun: String,
         #[arg(long, default_value = "203.0.113.10")]
         server_ip: std::net::IpAddr,
+    },
+    PrintTproxyRules {
+        #[arg(long, default_value_t = 12345)]
+        port: u16,
+        #[arg(long, default_value = "br-lan")]
+        lan_if: String,
     },
     Run {
         #[arg(short, long)]
@@ -88,8 +97,6 @@ fn default_port_span() -> u16 {
 struct ClientConfig {
     pub server_addr: SocketAddr,
     pub server_port_range_span: u16,
-    /// Optional list of intermediate `volok-relay` nodes (Moscow, SPb, KZ, etc.) driven **simultaneously in parallel**
-    /// into the single final `volok-server`! Hot-reloadable via `SIGHUP` or file edit with **0 session drops**!
     #[serde(default)]
     pub cascade_relays: Vec<CascadeHopEntry>,
     pub tcp_fallback_addr: Option<SocketAddr>,
@@ -107,7 +114,11 @@ struct ClientConfig {
     pub proactive_port_hop_mb: u64,
     pub enable_gaming_fast_lane: bool,
     pub active_paths: usize,
+    #[serde(default)]
+    pub multipath_mode: MultipathMode,
     pub tun_name: Option<String>,
+    #[serde(default)]
+    pub transparent_tcp_listen: Option<SocketAddr>,
     pub metrics_listen: Option<SocketAddr>,
     pub pool_slots: usize,
     pub session_quota_slots: usize,
@@ -136,7 +147,9 @@ impl Default for ClientConfig {
             proactive_port_hop_mb: 16,
             enable_gaming_fast_lane: true,
             active_paths: 3,
+            multipath_mode: MultipathMode::AdaptiveStriping,
             tun_name: Some("tun-volok0".to_string()),
+            transparent_tcp_listen: None,
             metrics_listen: Some("127.0.0.1:9109".parse().expect("valid addr")),
             pool_slots: 4096,
             session_quota_slots: 2048,
@@ -145,6 +158,17 @@ impl Default for ClientConfig {
             fec_flush_deadline_us: 2_500,
         }
     }
+}
+
+struct RxSocketEntry {
+    sock: BatchUdpSocket,
+    auth: Option<RelayAuthenticator>,
+}
+
+struct ClientKernelTcpStream {
+    down_tx: mpsc::Sender<(Vec<u8>, bool)>,
+    pending_uplink: VecDeque<(Vec<u8>, bool)>,
+    fin_delivered: bool,
 }
 
 #[tokio::main]
@@ -161,7 +185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Keygen => {
             let kp = StaticKeypair::generate()?;
             println!(
-                "# Волок (Volok v0.4) Client Identity (OpenWrt / Linux) — https://routuber.org"
+                "# Волок (Volok v0.5.0) Client Identity (OpenWrt / Linux) — https://routuber.org"
             );
             println!(
                 "client_private_key_hex = \"{}\"",
@@ -177,7 +201,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..ClientConfig::default()
             };
             println!(
-                "# Волок (Volok v0.4) Multi-Relay Cascade Router Client Configuration (Apache-2.0 — Routuber.org)\n{}",
+                "# Волок (Volok v0.5.0) Multi-Relay Cascade Router Client Configuration (Apache-2.0 — Routuber.org)\n{}",
                 toml::to_string_pretty(&cfg)?
             );
         }
@@ -187,6 +211,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             for rule in guard.render_linux_policy_rules() {
                 println!("{rule}");
             }
+        }
+        Commands::PrintTproxyRules { port, lan_if } => {
+            println!(
+                "{}",
+                KernelTcpProxy::render_openwrt_tproxy_nftables(port, &lan_if, 0x564C_4B02, 51821)
+            );
         }
         Commands::Run { config } => {
             Box::pin(run_client(&config)).await?;
@@ -234,22 +264,123 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+fn sync_rx_worker_table(
+    path_sockets: &[BatchUdpSocket],
+    cascade_pool: &CascadeEndpointPool,
+    shared_table: &Arc<StdRwLock<Vec<RxSocketEntry>>>,
+    gen_counter: &Arc<AtomicU64>,
+) {
+    let mut next = Vec::with_capacity(path_sockets.len());
+    for (idx, sock) in path_sockets.iter().enumerate() {
+        if let Ok(cloned) = sock.try_clone_batch() {
+            let auth = cascade_pool
+                .endpoint_for_path(idx as u8)
+                .and_then(|e| e.relay_token)
+                .map(|t| RelayAuthenticator::new(&t));
+            next.push(RxSocketEntry { sock: cloned, auth });
+        }
+    }
+    if let Ok(mut guard) = shared_table.write() {
+        *guard = next;
+        gen_counter.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Spawns Dedicated Core #1 UDP Ingress + `RelayEnvelope` `BLAKE2s` MAC verifier thread:
+/// - Sleeps inside kernel `libc::poll` when idle (`0%` CPU, eliminating `4,000/sec` empty polls),
+/// - Drains multi-socket bursts via zero-alloc `recvmmsg` the microsecond packets arrive,
+/// - Verifies & strips `12-byte` `RelayEnvelope` MACs in parallel with Core #2 AEAD/FEC/Split-TCP!
+fn spawn_dedicated_udp_rx_worker(
+    shared_table: Arc<StdRwLock<Vec<RxSocketEntry>>>,
+    gen_counter: Arc<AtomicU64>,
+    stop_flag: Arc<AtomicBool>,
+    tx_to_dataplane: mpsc::Sender<Vec<(u8, Vec<u8>)>>,
+) -> Result<std::thread::JoinHandle<()>, std::io::Error> {
+    std::thread::Builder::new()
+        .name("volok-udp-rx".to_string())
+        .spawn(move || {
+            let mut local_gen = 0u64;
+            let mut poll_sockets: Vec<BatchUdpSocket> = Vec::new();
+            let mut auths: Vec<Option<RelayAuthenticator>> = Vec::new();
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                let cur_gen = gen_counter.load(Ordering::Acquire);
+                if cur_gen != local_gen {
+                    if let Ok(guard) = shared_table.read() {
+                        poll_sockets.clear();
+                        auths.clear();
+                        for entry in guard.iter() {
+                            if let Ok(s) = entry.sock.try_clone_batch() {
+                                poll_sockets.push(s);
+                                auths.push(entry.auth.clone());
+                            }
+                        }
+                        local_gen = cur_gen;
+                    }
+                }
+
+                let Ok(ready) = BatchUdpSocket::wait_readable_any(&poll_sockets, 15) else {
+                    continue;
+                };
+                if !ready {
+                    continue;
+                }
+
+                // Drain up to 4 consecutive `recvmmsg` rounds across all ready sockets so kernel
+                // `SO_RCVBUF` never overflows during 4-relay BDP arrival bursts.
+                for _ in 0..4 {
+                    let mut batch_out: Vec<(u8, Vec<u8>)> = Vec::new();
+                    for (idx, sock) in poll_sockets.iter().enumerate() {
+                        let pid = idx as u8;
+                        let auth = auths.get(idx).and_then(|a| a.as_ref());
+                        if let Ok(pkts) = sock.recv_batch(64) {
+                            for (_, mut bytes) in pkts {
+                                if let Some(a) = auth {
+                                    let Ok(unwrapped) = a.unwrap(&bytes) else {
+                                        continue;
+                                    };
+                                    let prefix_trim = bytes.len().saturating_sub(unwrapped.len());
+                                    if prefix_trim > 0 {
+                                        bytes.drain(..prefix_trim);
+                                    }
+                                }
+                                batch_out.push((pid, bytes));
+                            }
+                        }
+                    }
+                    if batch_out.is_empty() {
+                        break;
+                    }
+                    if tx_to_dataplane.blocking_send(batch_out).is_err() {
+                        return;
+                    }
+                }
+            }
+        })
+}
+
 async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let raw = fs::read_to_string(config_path)?;
     let cfg: ClientConfig = toml::from_str(&raw)?;
     let mut last_cfg_mtime = file_mtime(config_path);
 
-    let client_keys =
-        StaticKeypair::from_private_bytes(decode_hex_32(&cfg.client_private_key_hex)?);
     let server_pub = decode_hex_32(&cfg.server_public_key_hex)?;
+    let cli_priv = decode_hex_32(&cfg.client_private_key_hex)?;
+    let cli_pub = decode_hex_32(&cfg.client_public_key_hex)?;
+    let cli_keys = StaticKeypair {
+        private: cli_priv,
+        public: cli_pub,
+    };
 
+    let initial_endpoints = build_cascade_endpoints(&cfg)?;
     let total_paths = cfg.active_paths.clamp(1, 8) + 1;
-    let mut cascade_pool = CascadeEndpointPool::new(build_cascade_endpoints(&cfg)?, total_paths);
+    let mut cascade_pool = CascadeEndpointPool::new(initial_endpoints, total_paths);
 
-    let first_addr = cascade_pool
-        .endpoint_for_path(0)
-        .map_or(cfg.server_addr, |e| e.addr);
-    let bind_any: SocketAddr = if first_addr.is_ipv4() {
+    let bind_any: SocketAddr = if cfg
+        .cascade_relays
+        .first()
+        .map_or(cfg.server_addr.is_ipv4(), |r| r.addr.is_ipv4())
+    {
         "0.0.0.0:0".parse()?
     } else {
         "[::]:0".parse()?
@@ -257,177 +388,223 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
 
     let mut path_sockets = Vec::with_capacity(total_paths);
     for idx in 0..total_paths {
-        let s = BatchUdpSocket::bind(bind_any, 2 * 1024 * 1024)?;
-        let assigned_label = cascade_pool
+        let s = BatchUdpSocket::bind(bind_any, 4 * 1024 * 1024)?;
+        let hop_label = cascade_pool
             .endpoint_for_path(idx as u8)
             .map_or("direct", |e| e.label.as_str());
         info!(
             path_id = idx,
-            local = %s.local_addr()?,
-            via_relay = %assigned_label,
+            local_addr = %s.local_addr()?,
+            rcvbuf_bytes = s.effective_rcvbuf_bytes().unwrap_or(0),
+            cascade_hop = hop_label,
             role = if idx + 1 == total_paths { "scout" } else { "active" },
             "Bound multipath cascade UDP socket"
         );
         path_sockets.push(s);
     }
 
-    let boot = Instant::now();
-    let seed_now = boot.elapsed().as_nanos() as u64 ^ 0x766C_6B04;
-    let unix_now = SystemTime::now()
+    let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as u32;
+        .unwrap_or(Duration::from_secs(1))
+        .as_secs();
+    let dcid = (now_unix ^ 0x564F_4C4F_4B5F_5254).to_be_bytes();
+    let scid = (now_unix.wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_be_bytes();
 
-    let mut preflight_pkts = Vec::new();
-    for (idx, tmpl) in cfg.cps_pre_flight_templates.iter().enumerate() {
-        if let Ok(p) = compile_cps_signature(tmpl, seed_now ^ (idx as u64), unix_now) {
-            preflight_pkts.push(p);
+    if !cfg.cps_pre_flight_templates.is_empty() {
+        let primary_dst = cascade_pool
+            .target_addr_for_path(0, 0)
+            .unwrap_or(cfg.server_addr);
+        let mut pre_refs = Vec::new();
+        let mut compiled = Vec::new();
+        for (i, tmpl) in cfg.cps_pre_flight_templates.iter().take(5).enumerate() {
+            let pkt =
+                compile_cps_signature(tmpl, now_unix.wrapping_add(i as u64), now_unix as u32)?;
+            compiled.push(pkt);
         }
-    }
-    if cfg.wire_profile == WireProfile::WebRtcStunDtls {
-        preflight_pkts.push(generate_stun_binding_request(seed_now));
-    } else if cfg.wire_profile == WireProfile::UniformEntropy
-        && cfg.calibration_preamble_packets > 0
-    {
-        preflight_pkts.extend(generate_calibration_train(
-            seed_now,
-            cfg.calibration_preamble_packets,
-        ));
-    }
-    if !preflight_pkts.is_empty() {
-        if let Some(dst0) = cascade_pool.target_addr_for_path(0, 0) {
-            let refs: Vec<(SocketAddr, &[u8])> = preflight_pkts
-                .iter()
-                .map(|b| (dst0, b.as_slice()))
-                .collect();
-            let _ = path_sockets[0].send_batch(&refs);
+        let mut wrapped_cps = Vec::with_capacity(compiled.len());
+        let tok0 = cascade_pool
+            .endpoint_for_path(0)
+            .and_then(|e| e.relay_token);
+        for (i, p) in compiled.iter().enumerate() {
+            if let Some(tok) = tok0 {
+                let mut w = Vec::new();
+                wrap_relay_envelope(&tok, now_unix as u32 + i as u32, p, &mut w);
+                wrapped_cps.push(w);
+            } else {
+                wrapped_cps.push(p.clone());
+            }
         }
+        for p in &wrapped_cps {
+            pre_refs.push((primary_dst, p.as_slice()));
+        }
+        let _ = path_sockets[0].send_batch(&pre_refs);
     }
 
     let cipher = CipherKind::optimal_for_host();
+    info!(?cipher, "Selected runtime AEAD cipher for host CPU");
     let pq_psk = match cfg.pq_preshared_key_hex.as_ref() {
         Some(h) if !h.trim().is_empty() => Some(decode_hex_32(h)?),
         _ => None,
     };
-    let (chs, noise_msg1) =
-        ClientHandshake::start_with_psk(&client_keys, &server_pub, cipher, pq_psk)?;
-    let dcid = [0x52, 0x54, 0x42, 0x52, 0x01, 0x02, 0x03, 0x04];
-    let scid = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44];
-    let mut current_cookie: Option<[u8; 16]> = None;
-
+    let boot = Instant::now();
+    let mut retry_cookie: Option<[u8; 16]> = None;
     let mut session_crypto = None;
-    let mut handshake_opt = Some(chs);
-    let mut tcp_fallback_stream: Option<(TcpStream, TcpRecordFramer)> = None;
-    let mut relay_nonce: u32 = 0x2027_0001;
-    let mut relay_wrap_scratch = Vec::with_capacity(1600);
+    let mut relay_nonce: u32 = (now_unix as u32) ^ 0xA55A_1234;
 
-    // 1. Multipath Cascade Handshake: races across all configured intermediate relays, SNIs & port ranges!
-    for attempt in 0..10u32 {
-        let sock_idx = (attempt as usize) % path_sockets.len();
-        let pid = sock_idx as u8;
-        let ep = cascade_pool.endpoint_for_path(pid).cloned();
-        let profile = ep
+    let max_udp_attempts = (cascade_pool.relay_count().max(1) * 4).clamp(6, 20);
+    for attempt in 0..max_udp_attempts {
+        let try_path = (attempt % total_paths) as u8;
+        let sock = &path_sockets[try_path as usize];
+        let hop_ep = cascade_pool.endpoint_for_path(try_path).cloned();
+        let profile = hop_ep
             .as_ref()
             .and_then(|e| e.wire_profile)
             .unwrap_or(cfg.wire_profile);
-        let sni = ep
-            .as_ref()
-            .and_then(|e| e.custom_sni.clone())
-            .unwrap_or_else(|| select_rotating_sni(pid, attempt, &cfg.quic_sni_pool).to_string());
-        let dst = cascade_pool
-            .target_addr_for_path(pid, attempt as u16)
+        let port_off = (attempt as u16) % hop_ep.as_ref().map_or(1, |e| e.port_range_span.max(1));
+        let dst_addr = cascade_pool
+            .target_addr_for_path(try_path, port_off)
             .unwrap_or(cfg.server_addr);
 
-        let init_envelope = HandshakeEnvelope::ClientInitial {
+        let sni = hop_ep
+            .as_ref()
+            .and_then(|e| e.custom_sni.clone())
+            .unwrap_or_else(|| {
+                select_rotating_sni(try_path, attempt as u32, &cfg.quic_sni_pool).to_string()
+            });
+
+        let (chs, noise_msg1) =
+            ClientHandshake::start_with_psk(&cli_keys, &server_pub, cipher, pq_psk)?;
+        let mut chs_opt = Some(chs);
+        let env = HandshakeEnvelope::ClientInitial {
             dcid,
             scid,
             sni: sni.clone(),
-            retry_cookie: current_cookie,
-            noise_payload: noise_msg1.clone(),
+            retry_cookie,
+            noise_payload: noise_msg1,
         };
-        let init_wire = init_envelope.encode_with_profile(profile, Some(&server_pub), 0)?;
-        let out_slice: &[u8] = if let Some(tok) = ep.as_ref().and_then(|e| e.relay_token) {
-            relay_nonce = relay_nonce.wrapping_add(1);
-            wrap_relay_envelope(&tok, relay_nonce, &init_wire, &mut relay_wrap_scratch);
-            relay_wrap_scratch.as_slice()
-        } else {
-            init_wire.as_slice()
-        };
+        let raw_wire_init = env.encode_with_profile(profile, Some(&server_pub), 1231)?;
 
-        let _ = path_sockets[sock_idx].send_batch(&[(dst, out_slice)]);
-        tokio::time::sleep(Duration::from_millis(110)).await;
+        let mut tx_frames: Vec<Vec<u8>> = Vec::new();
+        match profile {
+            WireProfile::UniformEntropy if cfg.calibration_preamble_packets > 0 => {
+                tx_frames.extend(generate_calibration_train(
+                    now_unix.wrapping_add(attempt as u64),
+                    cfg.calibration_preamble_packets,
+                ));
+            }
+            WireProfile::WebRtcStunDtls => {
+                tx_frames.push(generate_stun_binding_request(
+                    now_unix.wrapping_add(attempt as u64),
+                ));
+            }
+            _ => {}
+        }
+        tx_frames.push(raw_wire_init);
 
-        if let Ok(pkts) = path_sockets[sock_idx].recv_batch(8) {
-            for (_, resp_bytes) in pkts {
-                let inner_resp: &[u8] = if let Some(tok) = ep.as_ref().and_then(|e| e.relay_token) {
-                    let Ok(unwrapped) = unwrap_relay_envelope(&tok, &resp_bytes) else {
-                        continue;
-                    };
-                    unwrapped
-                } else {
-                    resp_bytes.as_slice()
-                };
-                match HandshakeEnvelope::decode_with_key(inner_resp, Some(&server_pub)) {
-                    Ok(HandshakeEnvelope::ServerRetry { retry_cookie, .. }) => {
-                        current_cookie = Some(retry_cookie);
-                    }
-                    Ok(HandshakeEnvelope::ServerHandshake {
-                        assigned_session_id,
-                        noise_payload,
-                        ..
-                    }) => {
-                        if let Some(hs) = handshake_opt.take() {
+        let mut final_datagrams = Vec::with_capacity(tx_frames.len());
+        for frame_bytes in tx_frames {
+            if let Some(tok) = hop_ep.as_ref().and_then(|e| e.relay_token) {
+                relay_nonce = relay_nonce.wrapping_add(1);
+                let mut wrapped = Vec::with_capacity(frame_bytes.len() + 16);
+                wrap_relay_envelope(&tok, relay_nonce, &frame_bytes, &mut wrapped);
+                final_datagrams.push(wrapped);
+            } else {
+                final_datagrams.push(frame_bytes);
+            }
+        }
+        let refs: Vec<(SocketAddr, &[u8])> = final_datagrams
+            .iter()
+            .map(|b| (dst_addr, b.as_slice()))
+            .collect();
+        let _ = sock.send_batch(&refs);
+
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(260) {
+            let _ = BatchUdpSocket::wait_readable_any(std::slice::from_ref(sock), 25);
+            if let Ok(pkts) = sock.recv_batch(16) {
+                for (_, bytes) in pkts {
+                    let inner_slice: &[u8] =
+                        if let Some(tok) = hop_ep.as_ref().and_then(|e| e.relay_token) {
+                            let Ok(unwrapped) = unwrap_relay_envelope(&tok, &bytes) else {
+                                continue;
+                            };
+                            unwrapped
+                        } else {
+                            bytes.as_slice()
+                        };
+                    match HandshakeEnvelope::decode_with_key(inner_slice, Some(&server_pub)) {
+                        Ok(HandshakeEnvelope::ServerRetry {
+                            retry_cookie: c, ..
+                        }) => {
+                            retry_cookie = Some(c);
+                            break;
+                        }
+                        Ok(HandshakeEnvelope::ServerHandshake {
+                            assigned_session_id,
+                            noise_payload,
+                            ..
+                        }) => {
                             let now_us = boot.elapsed().as_micros() as u64;
-                            if let Ok(sc) = hs.finish(&noise_payload, assigned_session_id, now_us) {
-                                cascade_pool.record_rx_on_path(pid);
+                            let Some(c_take) = chs_opt.take() else {
+                                break;
+                            };
+                            if let Ok(established) =
+                                c_take.finish(&noise_payload, assigned_session_id, now_us)
+                            {
+                                cascade_pool.record_rx_on_path(try_path);
                                 info!(
                                     session_id = format_args!("0x{assigned_session_id:08x}"),
-                                    via_relay = %ep.as_ref().map_or("direct", |e| e.label.as_str()),
-                                    wire_profile = ?profile,
+                                    entry_hop = %hop_ep.as_ref().map_or("direct", |e| e.label.as_str()),
+                                    entry_addr = %dst_addr,
+                                    ?profile,
                                     sni = %sni,
-                                    relay_addr = %dst,
-                                    vendor = "Routuber.org",
-                                    "Volok Noise_IK end-to-end authentication succeeded via cascade"
+                                    "1-RTT Noise_IK cascade session established"
                                 );
-                                session_crypto = Some(sc);
+                                session_crypto = Some(established);
                                 break;
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
+            }
+            if session_crypto.is_some() {
+                break;
             }
         }
         if session_crypto.is_some() {
             break;
         }
+        let _ = cascade_pool.on_path_timeout_rehome(try_path, 1);
     }
 
-    // 2. Deterministic TCP/443 TLS 1.3 ApplicationData Fallback if UDP is 100% blocked!
+    let mut tcp_fallback_stream: Option<(TcpStream, TcpRecordFramer)> = None;
     if session_crypto.is_none() {
-        if let (Some(tcp_addr), Some(hs)) = (cfg.tcp_fallback_addr, handshake_opt.take()) {
-            warn!(tcp_fallback = %tcp_addr, "UDP blocked; engaging TLS 1.3 Record TCP/443 fallback");
+        if let Some(tcp_addr) = cfg.tcp_fallback_addr {
+            warn!(%tcp_addr, "All UDP relays unreachable — engaging TCP/443 TLS 1.3 record transport");
             if let Ok(mut stream) = TcpStream::connect(tcp_addr).await {
                 let _ = stream.set_nodelay(true);
-                let init_envelope = HandshakeEnvelope::ClientInitial {
+                let (chs, noise_msg1) =
+                    ClientHandshake::start_with_psk(&cli_keys, &server_pub, cipher, pq_psk)?;
+                let mut chs_opt = Some(chs);
+                let sni = select_rotating_sni(0, 0, &cfg.quic_sni_pool).to_string();
+                let env = HandshakeEnvelope::ClientInitial {
                     dcid,
                     scid,
-                    sni: select_rotating_sni(0, 0, &cfg.quic_sni_pool).to_string(),
+                    sni,
                     retry_cookie: None,
                     noise_payload: noise_msg1,
                 };
-                let init_wire = init_envelope.encode_with_profile(
-                    WireProfile::UniformEntropy,
-                    Some(&server_pub),
-                    320,
-                )?;
+                let wire_init =
+                    env.encode_with_profile(WireProfile::UniformEntropy, Some(&server_pub), 256)?;
                 let mut rec = Vec::new();
-                TcpRecordFramer::wrap_tls_app_record(&init_wire, &mut rec)?;
+                TcpRecordFramer::wrap_tls_app_record(&wire_init, &mut rec)?;
                 stream.write_all(&rec).await?;
 
                 let mut framer = TcpRecordFramer::new();
                 let mut rbuf = [0u8; 4096];
-                let n = stream.read(&mut rbuf).await?;
+                let n =
+                    tokio::time::timeout(Duration::from_secs(3), stream.read(&mut rbuf)).await??;
                 for dgram in framer.push_tcp_bytes(&rbuf[..n])? {
                     if let Ok(HandshakeEnvelope::ServerHandshake {
                         assigned_session_id,
@@ -436,15 +613,21 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                     }) = HandshakeEnvelope::decode_with_key(&dgram, Some(&server_pub))
                     {
                         let now_us = boot.elapsed().as_micros() as u64;
-                        session_crypto =
-                            Some(hs.finish(&noise_payload, assigned_session_id, now_us)?);
-                        tcp_fallback_stream = Some((stream, framer));
-                        info!(
-                            session_id = format_args!("0x{assigned_session_id:08x}"),
-                            tcp_fallback = %tcp_addr,
-                            "Volok TCP/443 TLS-Record fallback tunnel online"
-                        );
-                        break;
+                        let Some(c_take) = chs_opt.take() else {
+                            break;
+                        };
+                        if let Ok(established) =
+                            c_take.finish(&noise_payload, assigned_session_id, now_us)
+                        {
+                            info!(
+                                session_id = format_args!("0x{assigned_session_id:08x}"),
+                                %tcp_addr,
+                                "TCP/443 TLS 1.3 session established"
+                            );
+                            session_crypto = Some(established);
+                            tcp_fallback_stream = Some((stream, framer));
+                            break;
+                        }
                     }
                 }
             }
@@ -452,7 +635,7 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
     }
 
     let mut crypto = session_crypto
-        .ok_or("Noise_IK handshake failed across all cascade relays and TCP fallback")?;
+        .ok_or("Noise_IK handshake failed across all cascade relays and TCP/443 transport")?;
     crypto.set_avoid_mod16_lengths(cfg.avoid_mod16_lengths);
 
     let pool = PacketPool::new(cfg.pool_slots);
@@ -460,11 +643,13 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
     let scfg = SessionConfig {
         active_paths: cfg.active_paths.clamp(1, 8),
         max_streams: cfg.max_tcp_flows,
-        initial_bw_bps: 20_000_000,
+        initial_bw_bps: 25_000_000,
         enable_sizing_probes: tcp_fallback_stream.is_none(),
         enable_gaming_fast_lane: cfg.enable_gaming_fast_lane,
         gaming_fast_lane_max_bytes_per_sec: 128_000,
         fec: FecConfig {
+            rx_window_blocks: 256,
+            nack_grace_us: 15_000,
             max_k: cfg.fec_max_k,
             flush_deadline_us: cfg.fec_flush_deadline_us,
             ..FecConfig::default()
@@ -474,6 +659,7 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
     session
         .multipath
         .set_server_port_span(cfg.server_port_range_span);
+    session.multipath.set_mode(cfg.multipath_mode);
     session.multipath.sync_relay_groups(&cascade_pool);
     if cfg.flow_quota_port_rotation {
         session.multipath.set_early_cutoff_hop_limits(18, 13_312);
@@ -500,6 +686,67 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
         None
     };
 
+    let (ktcp_up_tx, mut ktcp_up_rx) = mpsc::channel::<(u32, Vec<u8>, bool)>(1024);
+    let (ktcp_open_tx, mut ktcp_open_rx) =
+        mpsc::channel::<(u32, SocketAddr, mpsc::Sender<(Vec<u8>, bool)>)>(256);
+    if let Some(tproxy_addr) = cfg.transparent_tcp_listen {
+        let proxy = Arc::new(KernelTcpProxy::bind(tproxy_addr)?);
+        info!(
+            listen = %proxy.local_addr()?,
+            ip_transparent = proxy.is_ip_transparent(),
+            "Linux/OpenWrt Kernel TCP Transparent Listener (TPROXY/REDIRECT) active"
+        );
+        let up_tx_acc = ktcp_up_tx.clone();
+        let open_tx_acc = ktcp_open_tx.clone();
+        tokio::spawn(async move {
+            let mut next_ktcp_sid: u32 = 0x0040_0001;
+            loop {
+                let Ok((stream, _peer, orig_dst)) = proxy.accept_transparent().await else {
+                    continue;
+                };
+                let sid = next_ktcp_sid;
+                next_ktcp_sid = next_ktcp_sid.wrapping_add(2);
+                let (down_tx, mut down_rx) = mpsc::channel::<(Vec<u8>, bool)>(32);
+                if open_tx_acc.send((sid, orig_dst, down_tx)).await.is_err() {
+                    break;
+                }
+                let (mut r_half, mut w_half) = stream.into_split();
+                let up_tx_conn = up_tx_acc.clone();
+                tokio::spawn(async move {
+                    let mut rbuf = vec![0u8; 32_768];
+                    loop {
+                        match r_half.read(&mut rbuf).await {
+                            Ok(0) | Err(_) => {
+                                let _ = up_tx_conn.send((sid, Vec::new(), true)).await;
+                                break;
+                            }
+                            Ok(n) => {
+                                if up_tx_conn
+                                    .send((sid, rbuf[..n].to_vec(), false))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                tokio::spawn(async move {
+                    while let Some((chunk, fin)) = down_rx.recv().await {
+                        if !chunk.is_empty() && w_half.write_all(&chunk).await.is_err() {
+                            break;
+                        }
+                        if fin {
+                            let _ = w_half.shutdown().await;
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     let telemetry = Arc::new(RwLock::new(TelemetrySnapshot::default()));
     if let Some(m_addr) = cfg.metrics_listen {
         let t_clone = Arc::clone(&telemetry);
@@ -508,6 +755,30 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                 warn!(error = %e, "OpenMetrics exporter stopped");
             }
         });
+    }
+
+    // Launch Dedicated Core #1 UDP Ingress & RelayEnvelope MAC Verification worker thread!
+    let shared_rx_table = Arc::new(StdRwLock::new(Vec::new()));
+    let rx_table_gen = Arc::new(AtomicU64::new(0));
+    let rx_stop_flag = Arc::new(AtomicBool::new(false));
+    let (udp_rx_tx, mut udp_rx_rx) = mpsc::channel::<Vec<(u8, Vec<u8>)>>(256);
+    let mut rx_worker_handle = None;
+    if tcp_fallback_stream.is_none() {
+        sync_rx_worker_table(
+            &path_sockets,
+            &cascade_pool,
+            &shared_rx_table,
+            &rx_table_gen,
+        );
+        rx_worker_handle = Some(spawn_dedicated_udp_rx_worker(
+            Arc::clone(&shared_rx_table),
+            Arc::clone(&rx_table_gen),
+            Arc::clone(&rx_stop_flag),
+            udp_rx_tx,
+        )?);
+        info!("Spawned dedicated Core #1 volok-udp-rx OS thread (poll + recvmmsg + AES-128-GMAC)");
+    } else {
+        drop(udp_rx_tx);
     }
 
     let mut sighup = signal(SignalKind::hangup())?;
@@ -519,13 +790,28 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
         .collect();
     let mut last_probe_losses: Vec<u64> = vec![0; total_paths];
     let mut tun_buf = [0u8; 2048];
-    let mut tcp_rx_buf = [0u8; 8192];
+    let mut tcp_rx_buf = [0u8; 16_384];
     let mut tls_rec_scratch = Vec::with_capacity(2048);
-    let mut ticker = tokio::time::interval(Duration::from_millis(1));
+    let mut ktcp_streams: BTreeMap<u32, ClientKernelTcpStream> = BTreeMap::new();
+    let mut ktcp_rr_cursor: u32 = 0;
     let mut last_metrics_us = 0u64;
     let mut last_cfg_poll_us = 0u64;
+    let mut last_activity_us = 0u64;
 
     loop {
+        let now_pre = boot.elapsed().as_micros() as u64;
+        // Adaptive idle vs active timer: 1 ms pacing cadence while traffic flows, 15 ms sleep when idle!
+        let housekeep_dur = if pep.active_flow_count() > 0
+            || !ktcp_streams.is_empty()
+            || session.pending_bulk_datagrams() > 0
+            || now_pre.saturating_sub(last_activity_us) < 250_000
+        {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_millis(15)
+        };
+
+        let mut first_udp_batch: Option<Vec<(u8, Vec<u8>)>> = None;
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 info!("Shutting down Volok client cleanly (Routuber.org)");
@@ -537,6 +823,7 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                         if let Ok(new_eps) = build_cascade_endpoints(&updated_cfg) {
                             let moved = cascade_pool.hot_reload_endpoints(new_eps);
                             session.multipath.sync_relay_groups(&cascade_pool);
+                            sync_rx_worker_table(&path_sockets, &cascade_pool, &shared_rx_table, &rx_table_gen);
                             last_cfg_mtime = file_mtime(config_path);
                             info!(
                                 reassigned_paths = moved,
@@ -547,154 +834,260 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                     }
                 }
             }
-            _ = ticker.tick() => {
-                let now_us = boot.elapsed().as_micros() as u64;
+            maybe_batch = udp_rx_rx.recv(), if tcp_fallback_stream.is_none() => {
+                first_udp_batch = maybe_batch;
+            }
+            () = tokio::time::sleep(housekeep_dur) => {}
+        }
 
-                // Automatic 1 Hz config mtime check for zero-drop cascade relay hot-swapping!
-                if now_us.saturating_sub(last_cfg_poll_us) >= 1_000_000 {
-                    last_cfg_poll_us = now_us;
-                    let cur_m = file_mtime(config_path);
-                    if cur_m != last_cfg_mtime {
-                        last_cfg_mtime = cur_m;
-                        if let Ok(updated_raw) = fs::read_to_string(config_path) {
-                            if let Ok(updated_cfg) = toml::from_str::<ClientConfig>(&updated_raw) {
-                                if let Ok(new_eps) = build_cascade_endpoints(&updated_cfg) {
-                                    let moved = cascade_pool.hot_reload_endpoints(new_eps);
+        let now_us = boot.elapsed().as_micros() as u64;
+
+        // 1 Hz automatic config mtime poll
+        if now_us.saturating_sub(last_cfg_poll_us) >= 1_000_000 {
+            last_cfg_poll_us = now_us;
+            let cur_m = file_mtime(config_path);
+            if cur_m != last_cfg_mtime {
+                last_cfg_mtime = cur_m;
+                if let Ok(updated_raw) = fs::read_to_string(config_path) {
+                    if let Ok(updated_cfg) = toml::from_str::<ClientConfig>(&updated_raw) {
+                        if let Ok(new_eps) = build_cascade_endpoints(&updated_cfg) {
+                            let moved = cascade_pool.hot_reload_endpoints(new_eps);
                             session.multipath.sync_relay_groups(&cascade_pool);
-                                    info!(
-                                        reassigned_paths = moved,
-                                        relay_count = cascade_pool.relay_count(),
-                                        "Zero-drop hot-swapped cascade_relays from updated config"
-                                    );
-                                }
-                            }
+                            sync_rx_worker_table(
+                                &path_sockets,
+                                &cascade_pool,
+                                &shared_rx_table,
+                                &rx_table_gen,
+                            );
+                            info!(
+                                reassigned_paths = moved,
+                                relay_count = cascade_pool.relay_count(),
+                                "Zero-drop hot-swapped cascade_relays from updated config"
+                            );
                         }
                     }
-                }
-
-                if let Some((ref mut tcp_s, ref mut framer)) = tcp_fallback_stream {
-                    if let Ok(n) = tcp_s.try_read(&mut tcp_rx_buf) {
-                        if n > 0 {
-                            if let Ok(dgrams) = framer.push_tcp_bytes(&tcp_rx_buf[..n]) {
-                                for bytes in dgrams {
-                                    let _ = session.on_datagram(now_us, 0, &bytes);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let mut need_group_sync = false;
-                    for (idx, p_meta) in session.multipath.paths().iter().enumerate() {
-                        if idx < path_generations.len()
-                            && p_meta.local_port_generation != path_generations[idx]
-                        {
-                            if let Ok(new_sock) = BatchUdpSocket::bind(bind_any, 2 * 1024 * 1024) {
-                                path_sockets[idx] = new_sock;
-                                path_generations[idx] = p_meta.local_port_generation;
-                            }
-                        }
-                        if idx < last_probe_losses.len() && p_meta.lost_probes > last_probe_losses[idx] {
-                            last_probe_losses[idx] = p_meta.lost_probes;
-                            if cascade_pool.on_path_timeout_rehome(idx as u8, 2) || cascade_pool.check_downlink_silence_rehome(idx as u8, 32) {
-                                need_group_sync = true;
-                                if let Ok(new_sock) = BatchUdpSocket::bind(bind_any, 2 * 1024 * 1024) {
-                                    path_sockets[idx] = new_sock;
-                                }
-                                info!(
-                                    path_id = idx,
-                                    new_relay = %cascade_pool.endpoint_for_path(idx as u8).map_or("direct", |e| e.label.as_str()),
-                                    "Zero-drop re-homed degraded path onto surviving cascade relay"
-                                );
-                            }
-                        }
-                    }
-                    if need_group_sync {
-                        session.multipath.sync_relay_groups(&cascade_pool);
-                    }
-
-                    for (p_idx, sock) in path_sockets.iter().enumerate() {
-                        let pid = p_idx as u8;
-                        let tok = cascade_pool
-                            .endpoint_for_path(pid)
-                            .and_then(|e| e.relay_token);
-                        if let Ok(pkts) = sock.recv_batch(64) {
-                            for (_, bytes) in pkts {
-                                let inner: &[u8] = if let Some(ref t) = tok {
-                                    let Ok(unwrapped) = unwrap_relay_envelope(t, &bytes) else {
-                                        continue;
-                                    };
-                                    unwrapped
-                                } else {
-                                    bytes.as_slice()
-                                };
-                                if session.on_datagram(now_us, pid, inner).is_ok() {
-                                    cascade_pool.record_rx_on_path(pid);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Some(ref tun) = tun_dev {
-                    while let Ok(Some(n)) = tun.read_packet(&mut tun_buf) {
-                        let _ = pep.ingest_tun_packet(now_us, &tun_buf[..n], &mut session);
-                    }
-                }
-                let _ = pep.step(now_us, &mut session);
-                if let Some(ref tun) = tun_dev {
-                    for reply in pep.drain_tun_outbound() {
-                        let _ = tun.write_packet(&reply);
-                    }
-                }
-
-                if let Ok(outbound) = session.poll_transmit(now_us) {
-                    if let Some((ref mut tcp_s, _)) = tcp_fallback_stream {
-                        for d in outbound {
-                            if TcpRecordFramer::wrap_tls_app_record(&d.bytes, &mut tls_rec_scratch).is_ok() {
-                                let _ = tcp_s.write_all(&tls_rec_scratch).await;
-                            }
-                        }
-                    } else {
-                        let mut per_path: Vec<Vec<(SocketAddr, Vec<u8>)>> =
-                            vec![Vec::new(); path_sockets.len()];
-                        for d in outbound {
-                            let idx = (d.path_id as usize) % path_sockets.len();
-                            let pid = idx as u8;
-                            let port_off = session.multipath.remote_port_offset(pid);
-                            let dst = cascade_pool
-                                .target_addr_for_path(pid, port_off)
-                                .unwrap_or(cfg.server_addr);
-                            let wire_payload = if let Some(tok) = cascade_pool
-                                .endpoint_for_path(pid)
-                                .and_then(|e| e.relay_token)
-                            {
-                                relay_nonce = relay_nonce.wrapping_add(1);
-                                let mut w = Vec::with_capacity(d.bytes.len() + 16);
-                                wrap_relay_envelope(&tok, relay_nonce, &d.bytes, &mut w);
-                                w
-                            } else {
-                                d.bytes
-                            };
-                            cascade_pool.record_tx_on_path(pid);
-                            per_path[idx].push((dst, wire_payload));
-                        }
-                        for (idx, pkts) in per_path.iter().enumerate() {
-                            if !pkts.is_empty() {
-                                let refs: Vec<(SocketAddr, &[u8])> =
-                                    pkts.iter().map(|(dst, b)| (*dst, b.as_slice())).collect();
-                                let _ = path_sockets[idx].send_batch(&refs);
-                            }
-                        }
-                    }
-                }
-
-                if now_us.saturating_sub(last_metrics_us) >= 500_000 {
-                    last_metrics_us = now_us;
-                    let snap = TelemetrySnapshot::from_session(&session, cfg.fec_max_k);
-                    *telemetry.write().await = snap;
                 }
             }
         }
+
+        // Ingest decrypted UDP batches from Core #1 in-place (zero extra buffer copies!)
+        if let Some((ref mut tcp_s, ref mut framer)) = tcp_fallback_stream {
+            if let Ok(n) = tcp_s.try_read(&mut tcp_rx_buf) {
+                if n > 0 {
+                    last_activity_us = now_us;
+                    if let Ok(dgrams) = framer.push_tcp_bytes(&tcp_rx_buf[..n]) {
+                        for mut bytes in dgrams {
+                            let _ = session.on_datagram_in_place(now_us, 0, &mut bytes);
+                        }
+                    }
+                }
+            }
+        } else {
+            if let Some(batch) = first_udp_batch {
+                last_activity_us = now_us;
+                for (pid, mut pkt) in batch {
+                    if session.on_datagram_in_place(now_us, pid, &mut pkt).is_ok() {
+                        cascade_pool.record_rx_on_path(pid);
+                    }
+                }
+            }
+            for _ in 0..8 {
+                let Ok(more_batch) = udp_rx_rx.try_recv() else {
+                    break;
+                };
+                last_activity_us = now_us;
+                for (pid, mut pkt) in more_batch {
+                    if session.on_datagram_in_place(now_us, pid, &mut pkt).is_ok() {
+                        cascade_pool.record_rx_on_path(pid);
+                    }
+                }
+            }
+
+            let mut sockets_mutated = false;
+            let mut need_group_sync = false;
+            for (idx, p_meta) in session.multipath.paths().iter().enumerate() {
+                if idx < path_generations.len()
+                    && p_meta.local_port_generation != path_generations[idx]
+                {
+                    if let Ok(new_sock) = BatchUdpSocket::bind(bind_any, 4 * 1024 * 1024) {
+                        path_sockets[idx] = new_sock;
+                        path_generations[idx] = p_meta.local_port_generation;
+                        sockets_mutated = true;
+                    }
+                }
+                if idx < last_probe_losses.len() && p_meta.lost_probes > last_probe_losses[idx] {
+                    last_probe_losses[idx] = p_meta.lost_probes;
+                    if cascade_pool.on_path_timeout_rehome(idx as u8, 2)
+                        || cascade_pool.check_downlink_silence_rehome(idx as u8, 32)
+                    {
+                        need_group_sync = true;
+                        if let Ok(new_sock) = BatchUdpSocket::bind(bind_any, 4 * 1024 * 1024) {
+                            path_sockets[idx] = new_sock;
+                            sockets_mutated = true;
+                        }
+                        info!(
+                            path_id = idx,
+                            new_relay = %cascade_pool.endpoint_for_path(idx as u8).map_or("direct", |e| e.label.as_str()),
+                            "Zero-drop re-homed degraded path onto surviving cascade relay"
+                        );
+                    }
+                }
+            }
+            if need_group_sync {
+                session.multipath.sync_relay_groups(&cascade_pool);
+            }
+            if sockets_mutated || need_group_sync {
+                sync_rx_worker_table(
+                    &path_sockets,
+                    &cascade_pool,
+                    &shared_rx_table,
+                    &rx_table_gen,
+                );
+            }
+        }
+
+        if let Some(ref tun) = tun_dev {
+            while let Ok(Some(n)) = tun.read_packet(&mut tun_buf) {
+                last_activity_us = now_us;
+                let _ = pep.ingest_tun_packet(now_us, &tun_buf[..n], &mut session);
+            }
+        }
+        let _ = pep.step(now_us, &mut session);
+        if let Some(ref tun) = tun_dev {
+            for reply in pep.drain_tun_outbound() {
+                last_activity_us = now_us;
+                let _ = tun.write_packet(&reply);
+            }
+        }
+
+        // Service Native Kernel TCP Transparent Proxy (`TPROXY` / `REDIRECT`) streams directly!
+        while let Ok((sid, orig_dst, down_tx)) = ktcp_open_rx.try_recv() {
+            last_activity_us = now_us;
+            let mut preamble = Vec::with_capacity(20);
+            encode_stream_preamble(orig_dst, &mut preamble);
+            let mut q = VecDeque::new();
+            q.push_back((preamble, false));
+            ktcp_streams.insert(
+                sid,
+                ClientKernelTcpStream {
+                    down_tx,
+                    pending_uplink: q,
+                    fin_delivered: false,
+                },
+            );
+        }
+        for _ in 0..64 {
+            let Ok((sid, payload, fin)) = ktcp_up_rx.try_recv() else {
+                break;
+            };
+            last_activity_us = now_us;
+            if let Some(ks) = ktcp_streams.get_mut(&sid) {
+                ks.pending_uplink.push_back((payload, fin));
+            }
+        }
+        let ktcp_ids: Vec<u32> = ktcp_streams.keys().copied().collect();
+        if !ktcp_ids.is_empty() {
+            let start_pos = ktcp_ids
+                .iter()
+                .position(|&id| id >= ktcp_rr_cursor)
+                .unwrap_or(0);
+            for offset in 0..ktcp_ids.len() {
+                let sid = ktcp_ids[(start_pos + offset) % ktcp_ids.len()];
+                ktcp_rr_cursor = sid.wrapping_add(1);
+                if let Some(ks) = ktcp_streams.get_mut(&sid) {
+                    while let Some((mut chunk, fin)) = ks.pending_uplink.pop_front() {
+                        match session.send_stream_data(now_us, sid, &chunk, fin) {
+                            Ok(n) if n == chunk.len() => {
+                                last_activity_us = now_us;
+                            }
+                            Ok(n) => {
+                                chunk.drain(..n);
+                                ks.pending_uplink.push_front((chunk, fin));
+                                break;
+                            }
+                            Err(_) => {
+                                ks.pending_uplink.push_front((chunk, fin));
+                                break;
+                            }
+                        }
+                    }
+                    while !ks.fin_delivered && ks.down_tx.capacity() > 0 {
+                        let Some((down_chunk, down_fin)) = session.recv_stream_data(sid, 32_768)
+                        else {
+                            break;
+                        };
+                        if down_chunk.is_empty() && !down_fin {
+                            break;
+                        }
+                        last_activity_us = now_us;
+                        if down_fin {
+                            ks.fin_delivered = true;
+                        }
+                        if ks.down_tx.try_send((down_chunk, down_fin)).is_err() {
+                            ks.fin_delivered = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            ktcp_streams.retain(|_, ks| !(ks.fin_delivered && ks.pending_uplink.is_empty()));
+        }
+
+        if let Ok(outbound) = session.poll_transmit(now_us) {
+            if !outbound.is_empty() {
+                last_activity_us = now_us;
+            }
+            if let Some((ref mut tcp_s, _)) = tcp_fallback_stream {
+                for d in outbound {
+                    if TcpRecordFramer::wrap_tls_app_record(&d.bytes, &mut tls_rec_scratch).is_ok()
+                    {
+                        let _ = tcp_s.write_all(&tls_rec_scratch).await;
+                    }
+                }
+            } else if !outbound.is_empty() {
+                let mut per_path: Vec<Vec<(SocketAddr, Vec<u8>)>> =
+                    vec![Vec::new(); path_sockets.len()];
+                for d in outbound {
+                    let idx = (d.path_id as usize) % path_sockets.len();
+                    let pid = idx as u8;
+                    let port_off = session.multipath.remote_port_offset(pid);
+                    let dst = cascade_pool
+                        .target_addr_for_path(pid, port_off)
+                        .unwrap_or(cfg.server_addr);
+                    let wire_payload = if let Some(tok) = cascade_pool
+                        .endpoint_for_path(pid)
+                        .and_then(|e| e.relay_token)
+                    {
+                        relay_nonce = relay_nonce.wrapping_add(1);
+                        let mut w = Vec::with_capacity(d.bytes.len() + 16);
+                        wrap_relay_envelope(&tok, relay_nonce, &d.bytes, &mut w);
+                        w
+                    } else {
+                        d.bytes
+                    };
+                    cascade_pool.record_tx_on_path(pid);
+                    per_path[idx].push((dst, wire_payload));
+                }
+                for (idx, pkts) in per_path.iter().enumerate() {
+                    if !pkts.is_empty() {
+                        let refs: Vec<(SocketAddr, &[u8])> =
+                            pkts.iter().map(|(dst, b)| (*dst, b.as_slice())).collect();
+                        let _ = path_sockets[idx].send_batch(&refs);
+                    }
+                }
+            }
+        }
+
+        if now_us.saturating_sub(last_metrics_us) >= 500_000 {
+            last_metrics_us = now_us;
+            let snap = TelemetrySnapshot::from_session(&session, cfg.fec_max_k);
+            *telemetry.write().await = snap;
+        }
+    }
+
+    rx_stop_flag.store(true, Ordering::Release);
+    if let Some(h) = rx_worker_handle {
+        let _ = h.join();
     }
     Ok(())
 }

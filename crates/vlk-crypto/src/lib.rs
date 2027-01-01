@@ -20,7 +20,7 @@ use rand::RngCore;
 use sha2::Sha256;
 use std::net::SocketAddr;
 use thiserror::Error;
-use vlk_wire::{reconstruct_packet_num, ReplayWindow2048, ShortHeader, SHORT_HEADER_LEN};
+use vlk_wire::{reconstruct_packet_num, ReplayWindow8192, ShortHeader, SHORT_HEADER_LEN};
 
 pub const AEAD_TAG_LEN: usize = 16;
 pub const DEFAULT_REKEY_INTERVAL_US: u64 = 120_000_000; // 2 minutes
@@ -50,7 +50,9 @@ pub enum CipherKind {
 }
 
 impl CipherKind {
-    /// Automatically selects hardware AES-256-GCM on x86_64 with AES-NI, else ChaCha20-Poly1305.
+    /// Automatically selects hardware `AES-256-GCM` on `x86_64` (`AES-NI + PCLMULQDQ`) and
+    /// `aarch64` (`ARMv8 AES + PMULL` detected at runtime via `AT_HWCAP` or compile-time features),
+    /// falling back safely to `ChaCha20-Poly1305` on CPUs without hardware AES.
     pub fn optimal_for_host() -> Self {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
@@ -59,6 +61,23 @@ impl CipherKind {
             {
                 return Self::Aes256Gcm;
             }
+        }
+        #[cfg(all(target_arch = "aarch64", aes_armv8, polyval_armv8))]
+        {
+            if cfg!(target_feature = "aes")
+                || (std::arch::is_aarch64_feature_detected!("aes")
+                    && std::arch::is_aarch64_feature_detected!("pmull"))
+            {
+                return Self::Aes256Gcm;
+            }
+        }
+        #[cfg(all(
+            target_arch = "aarch64",
+            not(all(aes_armv8, polyval_armv8)),
+            target_feature = "aes"
+        ))]
+        {
+            return Self::Aes256Gcm;
         }
         Self::ChaCha20Poly1305
     }
@@ -507,7 +526,7 @@ pub struct SessionCrypto {
     rekey_packets_limit: u64,
     rekey_count: u64,
     avoid_mod16_lengths: bool,
-    replay: ReplayWindow2048,
+    replay: ReplayWindow8192,
 }
 
 impl SessionCrypto {
@@ -558,7 +577,7 @@ impl SessionCrypto {
             rekey_packets_limit: DEFAULT_REKEY_PACKETS,
             rekey_count: 0,
             avoid_mod16_lengths: false,
-            replay: ReplayWindow2048::new(),
+            replay: ReplayWindow8192::new(),
         }
     }
 
@@ -623,6 +642,21 @@ impl SessionCrypto {
     #[inline]
     pub fn rekey_count(&self) -> u64 {
         self.rekey_count
+    }
+
+    #[inline]
+    pub fn last_sealed_packet_num(&self) -> u64 {
+        self.next_packet_num.saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn recent_ack_bitmap_64(&self) -> u64 {
+        self.replay.recent_bitmap_64()
+    }
+
+    #[inline]
+    pub fn recent_ack_ranges(&self, max_ranges: usize, scan_depth: u64) -> Vec<(u64, u64)> {
+        self.replay.recent_ack_ranges(max_ranges, scan_depth)
     }
 
     #[inline]

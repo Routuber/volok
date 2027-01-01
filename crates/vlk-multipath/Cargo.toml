@@ -11,6 +11,7 @@ description = "Asymmetric N+1 ECMP path scheduler, 16KB/25-pkt stateful middlebo
 workspace = true
 
 [dependencies]
+serde.workspace = true
 thiserror.workspace = true
 vlk-wire = { path = "../vlk-wire" }
 

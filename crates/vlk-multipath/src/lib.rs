@@ -21,6 +21,24 @@ pub const REQUIRED_BRACKETED_DROPS: u8 = 4;
 /// Default steady-state proactive Make-Before-Break UDP port-hop byte budget (`16 MiB` per 5-tuple).
 pub const DEFAULT_PROACTIVE_HOP_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Multipath traffic-distribution discipline (`Volok v0.5`):
+/// - `SingleBestPath`: Pins bulk traffic to the single lowest-RTT healthy active relay (`0` inter-relay reordering!).
+/// - `FlowBalanced`: Pins each individual `stream_id` (`TCP` flow) consistently to a single healthy active relay
+///   weighted by inverse RTT (`0` intra-stream reordering + multi-relay aggregate capacity across parallel flows!).
+/// - `AdaptiveStriping`: Earliest-Arrival-Time (`ETT = SRTT/2 + QueuedBytes/PathBW`) scheduler — sends on the single
+///   fastest relay until its queue delay exceeds the RTT gap to slower relays, spilling onto secondary relays ONLY when
+///   striping provably increases single-flow throughput!
+/// - `WeightedRoundRobin`: Packet-level WRR across all active paths (used for rapid 5-tuple flow-quota rotation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MultipathMode {
+    SingleBestPath,
+    FlowBalanced,
+    #[default]
+    AdaptiveStriping,
+    WeightedRoundRobin,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathRole {
     Active,
@@ -87,6 +105,9 @@ impl PathState {
 
 pub struct MultipathScheduler {
     paths: Vec<PathState>,
+    mode: MultipathMode,
+    path_queued_bytes: Vec<u64>,
+    last_queue_decay_us: u64,
     active_k: usize,
     rr_cursor: usize,
     server_port_span: u16,
@@ -110,8 +131,12 @@ impl MultipathScheduler {
             };
             paths.push(PathState::new(i as u8, role));
         }
+        let total_n = paths.len();
         Self {
             paths,
+            mode: MultipathMode::AdaptiveStriping,
+            path_queued_bytes: vec![0u64; total_n],
+            last_queue_decay_us: 0,
             active_k: k,
             rr_cursor: 0,
             server_port_span: 1,
@@ -148,6 +173,7 @@ impl MultipathScheduler {
         max_pkts_per_5tuple: u64,
         max_bytes_per_5tuple: u64,
     ) {
+        self.mode = MultipathMode::WeightedRoundRobin;
         let pkts = max_pkts_per_5tuple.max(8);
         let bytes = max_bytes_per_5tuple.max(6_144);
         for (i, p) in self.paths.iter_mut().enumerate() {
@@ -167,6 +193,39 @@ impl MultipathScheduler {
         self.paths.len()
     }
 
+    /// Returns `(max_active_srtt_us - min_active_srtt_us)` across active healthy paths so
+    /// FEC reorder grace and NACK timers adapt automatically to heterogeneous multi-relay RTT spread.
+    #[inline]
+    pub fn active_rtt_spread_us(&self) -> u64 {
+        let mut min_rtt = u64::MAX;
+        let mut max_rtt = 0u64;
+        let mut count = 0usize;
+        for p in &self.paths {
+            if p.role == PathRole::Active && p.loss_ewma < 0.45 {
+                min_rtt = min_rtt.min(p.srtt_us);
+                max_rtt = max_rtt.max(p.srtt_us);
+                count += 1;
+            }
+        }
+        if count <= 1 || max_rtt <= min_rtt {
+            0
+        } else {
+            max_rtt - min_rtt
+        }
+    }
+
+    /// Returns maximum `srtt_us` among currently active paths (`40_000` fallback).
+    #[inline]
+    pub fn max_active_srtt_us(&self) -> u64 {
+        self.paths
+            .iter()
+            .filter(|p| p.role == PathRole::Active)
+            .map(|p| p.srtt_us)
+            .max()
+            .unwrap_or(40_000)
+            .max(1_000)
+    }
+
     #[inline]
     pub fn scout_path_id(&self) -> Option<u8> {
         self.paths
@@ -184,7 +243,170 @@ impl MultipathScheduler {
             .map_or(0, |p| p.remote_port_offset)
     }
 
+    #[inline]
+    pub fn mode(&self) -> MultipathMode {
+        self.mode
+    }
+
+    #[inline]
+    pub fn set_mode(&mut self, mode: MultipathMode) {
+        self.mode = mode;
+    }
+
+    /// Returns the observed EWMA packet loss `[0.0 .. 1.0]` for a specific `path_id`,
+    /// allowing `TransportSession` to make per-path FEC vs direct-STREAM decisions!
+    #[inline]
+    pub fn path_loss_ewma(&self, path_id: u8) -> f64 {
+        self.paths
+            .iter()
+            .find(|p| p.path_id == path_id)
+            .map_or(0.0, |p| p.loss_ewma)
+    }
+
+    /// Drains virtual per-path queued byte estimators at `total_btl_bw_bps` so `AdaptiveStriping`
+    /// predicts each candidate relay's Exact Arrival Time (`ETT_us = srtt/2 + queue_bytes / path_bw`).
+    pub fn decay_path_queues(&mut self, now_us: u64, total_btl_bw_bps: u64) {
+        if self.last_queue_decay_us == 0 {
+            self.last_queue_decay_us = now_us;
+            return;
+        }
+        let dt_us = now_us.saturating_sub(self.last_queue_decay_us);
+        if dt_us == 0 {
+            return;
+        }
+        self.last_queue_decay_us = now_us;
+        let active_cnt = self
+            .paths
+            .iter()
+            .filter(|p| p.role == PathRole::Active && p.loss_ewma < 0.40)
+            .count()
+            .max(1) as u64;
+        let _ = active_cnt;
+        let per_path_bw = total_btl_bw_bps.max(2_500_000);
+        let drained = ((u128::from(per_path_bw) * u128::from(dt_us)) / 1_000_000) as u64;
+        for q in &mut self.path_queued_bytes {
+            *q = q.saturating_sub(drained);
+        }
+    }
+
+    /// Selects the optimal transmit path for `stream_id` (`None` = control / non-stream packet)
+    /// under the configured `MultipathMode`, accounting `est_pkt_bytes` into the chosen path's arrival-time queue.
+    pub fn select_tx_path_for_stream(
+        &mut self,
+        now_us: u64,
+        stream_id: Option<u32>,
+        est_pkt_bytes: usize,
+        total_btl_bw_bps: u64,
+    ) -> u8 {
+        self.decay_path_queues(now_us, total_btl_bw_bps);
+        match self.mode {
+            MultipathMode::WeightedRoundRobin => {
+                let pid = self.select_tx_path_wrr();
+                if let Some(q) = self.path_queued_bytes.get_mut(pid as usize) {
+                    *q = q.saturating_add(est_pkt_bytes as u64);
+                }
+                pid
+            }
+            MultipathMode::SingleBestPath => {
+                let pid = self.select_sticky_best_gaming_path();
+                if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == pid) {
+                    p.tx_packets += 1;
+                }
+                if let Some(q) = self.path_queued_bytes.get_mut(pid as usize) {
+                    *q = q.saturating_add(est_pkt_bytes as u64);
+                }
+                pid
+            }
+            MultipathMode::FlowBalanced => {
+                let Some(sid) = stream_id else {
+                    return self.select_sticky_best_gaming_path();
+                };
+                // Deterministic inverse-RTT weighted bucket hash per `stream_id`:
+                // keeps 100% of a TCP stream's packets on ONE healthy relay (0 reordering!),
+                // while distributing distinct TCP connections proportionally to path quality!
+                let mut healthy: Vec<(u8, u64)> = Vec::with_capacity(self.paths.len());
+                let mut total_weight = 0u64;
+                for p in &self.paths {
+                    if p.role == PathRole::Active && p.loss_ewma < 0.25 {
+                        let w = ((1_000_000.0 * (1.0 - p.loss_ewma))
+                            / (p.srtt_us.max(1_000) as f64))
+                            .clamp(1.0, 10_000.0) as u64;
+                        total_weight += w;
+                        healthy.push((p.path_id, total_weight));
+                    }
+                }
+                if healthy.is_empty() || total_weight == 0 {
+                    return self.select_tx_path_wrr();
+                }
+                let hash = u64::from(sid.wrapping_mul(0x9E37_79B1)) % total_weight;
+                let chosen_pid = healthy
+                    .iter()
+                    .find(|&&(_, cum_w)| hash < cum_w)
+                    .map_or(healthy[0].0, |&(pid, _)| pid);
+                if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == chosen_pid) {
+                    p.tx_packets += 1;
+                }
+                chosen_pid
+            }
+            MultipathMode::AdaptiveStriping => {
+                // Earliest-Arrival-Time (`ETT`) scheduler:
+                // Predicts arrival time `ETT_us = owd_us + queue_delay_us + loss_penalty_us` for each healthy relay.
+                // When the fastest relay (e.g. 30 ms) is not saturated, 100% of packets stay on the 30 ms relay
+                // (`0` reordering, `0` wasted repairs!). Only when queue buildup on the 30 ms relay exceeds
+                // the latency gap to a 60 ms relay does traffic spill onto the secondary relay!
+                let active_cnt = self
+                    .paths
+                    .iter()
+                    .filter(|p| p.role == PathRole::Active && p.loss_ewma < 0.35)
+                    .count()
+                    .max(1) as u64;
+                let _ = active_cnt;
+                let per_path_bw = total_btl_bw_bps.max(2_500_000);
+
+                let mut best_idx: Option<usize> = None;
+                let mut best_ett_us = u64::MAX;
+                for (idx, p) in self.paths.iter().enumerate() {
+                    if p.role != PathRole::Active || p.loss_ewma >= 0.38 {
+                        continue;
+                    }
+                    let owd_us = p.srtt_us / 2;
+                    let q_bytes = self.path_queued_bytes.get(idx).copied().unwrap_or(0);
+                    let q_delay_us =
+                        ((u128::from(q_bytes) * 1_000_000) / u128::from(per_path_bw)) as u64;
+                    let loss_pen_us = (p.loss_ewma * 120_000.0) as u64
+                        + u64::from(p.consecutive_probe_losses) * 20_000;
+                    let ett_us = owd_us
+                        .saturating_add(q_delay_us)
+                        .saturating_add(loss_pen_us);
+                    if ett_us < best_ett_us {
+                        best_ett_us = ett_us;
+                        best_idx = Some(idx);
+                    }
+                }
+                if let Some(chosen) = best_idx {
+                    self.paths[chosen].tx_packets += 1;
+                    if let Some(q) = self.path_queued_bytes.get_mut(chosen) {
+                        *q = q.saturating_add(est_pkt_bytes as u64);
+                    }
+                    return self.paths[chosen].path_id;
+                }
+                self.select_tx_path_wrr()
+            }
+        }
+    }
+
     pub fn select_tx_path(&mut self) -> u8 {
+        if self.mode == MultipathMode::SingleBestPath {
+            let pid = self.select_sticky_best_gaming_path();
+            if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == pid) {
+                p.tx_packets += 1;
+            }
+            return pid;
+        }
+        self.select_tx_path_wrr()
+    }
+
+    pub fn select_tx_path_wrr(&mut self) -> u8 {
         let mut total_w = 0.0;
         let mut best_idx: Option<usize> = None;
         let mut best_credit = f64::NEG_INFINITY;
@@ -445,8 +667,13 @@ impl MultipathScheduler {
     pub fn on_path_probe_ack(&mut self, path_id: u8, rtt_us: u64) {
         if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == path_id) {
             let clamped_rtt = rtt_us.clamp(500, 5_000_000);
-            p.srtt_us = ((p.srtt_us * 7) + clamped_rtt) / 8;
-            p.min_rtt_us = p.min_rtt_us.min(clamped_rtt);
+            if p.acked_packets == 0 {
+                p.srtt_us = clamped_rtt;
+                p.min_rtt_us = clamped_rtt;
+            } else {
+                p.srtt_us = ((p.srtt_us * 7) + clamped_rtt) / 8;
+                p.min_rtt_us = p.min_rtt_us.min(clamped_rtt);
+            }
             p.loss_ewma = (p.loss_ewma * 0.86).clamp(0.0, 0.99);
             p.acked_packets += 1;
             p.consecutive_probe_losses = 0;

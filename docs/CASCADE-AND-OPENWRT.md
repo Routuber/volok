@@ -1,4 +1,4 @@
-# Руководство оператора: Мульти-релейные каскады и роутеры OpenWrt (`Волок v0.4.0`)
+# Руководство оператора: Мульти-релейные каскады и роутеры OpenWrt (`Волок v0.5.0`)
 
 Инженерная памятка **[Routuber.org](https://routuber.org)** по развёртыванию отказоустойчивой каскадной сети `Волок` без разрыва пользовательских сессий.
 
@@ -28,7 +28,9 @@ enable_gaming_fast_lane = true
 cookie_flood_threshold_per_sec = 100
 max_sessions = 1024
 pool_slots = 65536
-session_quota_slots = 512
+session_quota_slots = 4096
+worker_threads = 0
+multipath_mode = "adaptive_striping"
 max_streams_per_session = 256
 fec_max_k = 48
 fec_flush_deadline_us = 3000
@@ -74,4 +76,24 @@ max_flows = 8192
 4. Примените изолированные правила policy-routing для защиты от перехвата маршрутов через `DHCP Option 121` (`CVE-2024-3661`):
    ```sh
    volok-client print-tunnel-vision-rules --tun tun-volok0 --server-ip 198.51.100.11 | sh
+   ```
+
+## 4. Сборка под ARMv8 (`MediaTek MT7981` / Cortex-A53) и прямой режим `nftables TPROXY`
+
+1. Кросс-компиляция статического бинарника `aarch64-unknown-linux-musl` с аппаратными инструкциями `ARMv8 AES + PMULL` (`AESE` и `PMULL` для `AES-256-GCM` и `AES-128-GMAC`):
+   ```bash
+   rustup target add aarch64-unknown-linux-musl
+   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc \
+     cargo build --profile openwrt --target aarch64-unknown-linux-musl --bins
+   # Размер target/aarch64-unknown-linux-musl/openwrt/volok-client: ~1.63 МиБ
+   ```
+2. Чтобы разгрузить процессор роутера от пользовательского TCP/IP-стека `smoltcp` на тяжёлых TCP-загрузках, включите в `/etc/volok/client.toml` прямой прозрачный сокет ядра Linux и умный планировщик `adaptive_striping`:
+   ```toml
+   multipath_mode = "adaptive_striping" # либо "flow_balanced" / "single_best_path"
+   transparent_tcp_listen = "0.0.0.0:12345"
+   tun_name = "tun-volok0"              # сохраняется для UDP, игр и голоса
+   ```
+3. Сгенерируйте и примените правила `nftables` (`fw4` в OpenWrt 23.05 / 24.10) для перенаправления LAN TCP напрямую в ядерный сокет `volok-client`:
+   ```sh
+   volok-client print-tproxy-rules --port 12345 --lan-if br-lan | sh
    ```

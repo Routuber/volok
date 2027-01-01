@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Automated 18-Gate concurrency, 256MB memory-wall, SIGSTOP CPU-starvation, mobile LTE/Subway/Wi-Fi, ISP policer, UDP-Gaming, and RFC 9001 / STUN / TLV wire framing stress-test suite for Volok"
+description = "Automated 28-Gate concurrency, 256MB memory-wall, SIGSTOP CPU-starvation, mobile LTE/Subway/Wi-Fi, ISP policer, UDP-Gaming, embedded OpenWrt router BDP/eviction/skew/multi-core sharding, and RFC 9001 / STUN / TLV wire framing stress-test suite for Volok"
 
 [lints]
 workspace = true
@@ -20,11 +20,15 @@ rand_chacha.workspace = true
 reed-solomon-simd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+smoltcp.workspace = true
+tokio.workspace = true
 vlk-buf = { path = "../../crates/vlk-buf" }
 vlk-wire = { path = "../../crates/vlk-wire" }
 vlk-crypto = { path = "../../crates/vlk-crypto" }
 vlk-fec = { path = "../../crates/vlk-fec" }
 vlk-multipath = { path = "../../crates/vlk-multipath" }
+vlk-pep = { path = "../../crates/vlk-pep" }
 vlk-transport = { path = "../../crates/vlk-transport" }
 vlk-io-linux = { path = "../../crates/vlk-io-linux" }
 vlk-sim = { path = "../../crates/vlk-sim" }

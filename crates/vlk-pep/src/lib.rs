@@ -114,8 +114,8 @@ impl Default for PepConfig {
         Self {
             mtu: 1500,
             max_tcp_flows: 256,
-            socket_rx_window_bytes: 32_768,
-            socket_tx_window_bytes: 65_536,
+            socket_rx_window_bytes: 131_072,
+            socket_tx_window_bytes: 262_144,
         }
     }
 }
@@ -126,6 +126,8 @@ struct FlowEntry {
     dst_port: u16,
     preamble_sent: bool,
     fin_sent_to_tunnel: bool,
+    pending_downlink: VecDeque<u8>,
+    fin_pending_downlink: bool,
 }
 
 /// Dual-Stack (`IPv4 + IPv6`) Transparent AnyIP Userspace Split-TCP terminator.
@@ -264,6 +266,8 @@ impl SplitTcpProxy {
                     dst_port,
                     preamble_sent: false,
                     fin_sent_to_tunnel: false,
+                    pending_downlink: VecDeque::new(),
+                    fin_pending_downlink: false,
                 },
             );
             self.total_syn_accepted += 1;
@@ -283,17 +287,50 @@ impl SplitTcpProxy {
 
         for (&stream_id, flow) in &mut self.flows {
             let sock = self.sockets.get_mut::<tcp::Socket<'_>>(flow.handle);
-            if sock.can_send() {
-                let avail = sock.send_capacity() - sock.send_queue();
-                if avail > 0 {
-                    if let Some((chunk, fin)) = session.recv_stream_data(stream_id, avail) {
-                        if !chunk.is_empty() {
-                            let _ = sock.send_slice(&chunk);
+            while sock.can_send() {
+                if !flow.pending_downlink.is_empty() {
+                    let (left, _) = flow.pending_downlink.as_slices();
+                    match sock.send_slice(left) {
+                        Ok(written) if written > 0 => {
+                            flow.pending_downlink.drain(..written);
+                            continue;
                         }
-                        if fin {
+                        _ => break,
+                    }
+                }
+                if flow.fin_pending_downlink {
+                    flow.fin_pending_downlink = false;
+                    sock.close();
+                    break;
+                }
+                let avail = sock.send_capacity().saturating_sub(sock.send_queue());
+                if avail == 0 {
+                    if let Some((chunk, fin)) = session.recv_stream_data(stream_id, 0) {
+                        if chunk.is_empty() && fin {
                             sock.close();
                         }
                     }
+                    break;
+                }
+                let Some((chunk, fin)) = session.recv_stream_data(stream_id, avail) else {
+                    break;
+                };
+                if chunk.is_empty() && !fin {
+                    break;
+                }
+                if !chunk.is_empty() {
+                    let written = sock.send_slice(&chunk).unwrap_or(0);
+                    if written < chunk.len() {
+                        flow.pending_downlink.extend(&chunk[written..]);
+                        if fin {
+                            flow.fin_pending_downlink = true;
+                        }
+                        break;
+                    }
+                }
+                if fin {
+                    sock.close();
+                    break;
                 }
             }
         }
@@ -388,6 +425,17 @@ impl SplitTcpProxy {
         }
 
         let _ = self.iface.poll(ts, &mut self.device, &mut self.sockets);
+        // Drain up to 64 TCP segments per scheduler tick so high-BDP bursts empty
+        // `smoltcp` send buffers immediately instead of capping throughput to 1-2 MSS/tick.
+        for _ in 0..64 {
+            let before = self.device.tx_to_tun.len();
+            let _ = self
+                .iface
+                .poll_egress(ts, &mut self.device, &mut self.sockets);
+            if self.device.tx_to_tun.len() == before {
+                break;
+            }
+        }
         self.reap_closed_flows();
         Ok(())
     }
@@ -407,6 +455,25 @@ impl SplitTcpProxy {
         for (sid, h) in dead {
             self.sockets.remove(h);
             self.flows.remove(&sid);
+        }
+    }
+}
+
+pub fn encode_stream_preamble(dst: SocketAddr, out: &mut Vec<u8>) {
+    match dst {
+        SocketAddr::V4(v4) => {
+            out.reserve(STREAM_PREAMBLE_V4_LEN);
+            out.push(1);
+            out.push(4);
+            out.extend_from_slice(&v4.ip().octets());
+            out.extend_from_slice(&v4.port().to_be_bytes());
+        }
+        SocketAddr::V6(v6) => {
+            out.reserve(STREAM_PREAMBLE_V6_LEN);
+            out.push(1);
+            out.push(6);
+            out.extend_from_slice(&v6.ip().octets());
+            out.extend_from_slice(&v6.port().to_be_bytes());
         }
     }
 }
@@ -727,5 +794,29 @@ mod tests {
         let (target, pre_len) = parse_stream_preamble(&server_rx).expect("valid v4 preamble");
         assert_eq!(target, "93.184.216.34:443".parse::<SocketAddr>().unwrap());
         assert_eq!(&server_rx[pre_len..], &payload_to_send[..]);
+
+        // Verify a single scheduler step drains > 8 TCP segments for high-BDP bursts without 2-MSS/tick throttling
+        now_us += 20_000;
+        assert_eq!(
+            srv_session
+                .send_stream_data(now_us, 1, &[0x42; 16_384], false)
+                .unwrap(),
+            16_384
+        );
+        for mut d in srv_session.poll_transmit(now_us + 5_000).unwrap() {
+            cli_session
+                .on_datagram_in_place(now_us + 6_000, d.path_id, &mut d.bytes)
+                .unwrap();
+        }
+        pep.step(now_us + 7_000, &mut cli_session).unwrap();
+        let data_segs = pep
+            .drain_tun_outbound()
+            .iter()
+            .filter(|p| p.len() > 80)
+            .count();
+        assert!(
+            data_segs >= 5,
+            "expected full 8192B window (>= 5 segments) drained in 1 step, got {data_segs}"
+        );
     }
 }

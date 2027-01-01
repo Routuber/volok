@@ -53,9 +53,9 @@ impl Default for FecConfig {
             loss_safety_alpha: 1.25,
             burst_beta: 1.0,
             max_redundancy_ratio: 0.38,
-            history_blocks: 64,
-            rx_window_blocks: 96,
-            nack_grace_us: 8_000,
+            history_blocks: 192,
+            rx_window_blocks: 256,
+            nack_grace_us: 10_000,
         }
     }
 }
@@ -146,6 +146,11 @@ impl AdaptiveFecEncoder {
         self.queue_inflated_by_congestion = inflated;
     }
 
+    #[inline]
+    pub fn reset_loss_estimate(&mut self, initial_loss: f64) {
+        self.effective_loss = initial_loss.clamp(0.0, 0.60);
+    }
+
     pub fn update_loss_estimate(&mut self, observed_loss: f64) {
         let clamped = observed_loss.clamp(0.0, 0.60);
         if clamped > self.effective_loss {
@@ -155,6 +160,8 @@ impl AdaptiveFecEncoder {
                 0.45
             };
             self.effective_loss = (1.0 - attack) * self.effective_loss + attack * clamped;
+        } else if clamped < 0.001 {
+            self.effective_loss *= 0.72;
         } else {
             self.effective_loss = 0.84 * self.effective_loss + 0.16 * clamped;
         }
@@ -467,6 +474,36 @@ impl AdaptiveFecEncoder {
         }
     }
 
+    /// Releases `PacketPool` / `SessionQuota` buffers for all historical FEC blocks strictly older
+    /// than `min_keep_block_id` once acknowledged as completed by the peer's `StreamSync`.
+    pub fn prune_blocks_before(&mut self, min_keep_block_id: u32) {
+        if min_keep_block_id <= 1 {
+            return;
+        }
+        while let Some(front) = self.history.front() {
+            if front.block_id < min_keep_block_id {
+                self.history.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Returns the `block_id` that any currently pending (or next pushed) shard belongs to.
+    #[inline]
+    pub fn current_pending_or_next_block_id(&self) -> u32 {
+        self.next_block_id
+    }
+
+    /// Returns the oldest `block_id` still retained in `history` for `Parity-ARQ` repair
+    /// (or `self.next_block_id` when `history` is empty).
+    #[inline]
+    pub fn oldest_retained_block_id(&self) -> u32 {
+        self.history
+            .front()
+            .map_or(self.next_block_id, |b| b.block_id)
+    }
+
     /// Returns the most recently emitted `block_id` (`0` if none emitted yet) for QUIC-style Tail-PTO notification.
     #[inline]
     pub fn latest_emitted_block_id(&self) -> u32 {
@@ -487,14 +524,21 @@ struct RxBlockState {
     last_nack_us: Option<u64>,
     in_flight_requested: usize,
     completed: bool,
+    loss_accounted: bool,
+    received_orig_mask: u128,
     emitted_mask: u128,
     originals: BTreeMap<usize, Vec<u8>>,
     recoveries: BTreeMap<usize, Vec<u8>>,
     xor_parity: Option<Vec<u8>>,
 }
 
-/// Hybrid SIMD-XOR + `reed-solomon-simd` decoder with deduplicated `Parity-ARQ` NACK tracking.
+/// Hybrid SIMD-XOR + `reed-solomon-simd` decoder with deduplicated `Parity-ARQ` NACK tracking,
+/// matured original-only wire-loss accounting (immune to multi-relay RTT skew & unused parity),
+/// and adaptive deferred RS decoding (`reorder_grace_us`).
 pub struct AdaptiveFecDecoder {
+    /// Grace window (`µs`) allowing reordered original shards across heterogeneous relays
+    /// to arrive naturally before spending CPU on `GF(2^8)` Reed-Solomon decoding.
+    pub reorder_grace_us: u64,
     cfg: FecConfig,
     blocks: BTreeMap<u32, RxBlockState>,
     highest_block_id: u32,
@@ -503,6 +547,7 @@ pub struct AdaptiveFecDecoder {
     pub total_direct_delivered: u64,
     pub total_fec_recovered: u64,
     pub total_xor_fast_recovered: u64,
+    pub total_rs_decodes: u64,
     pub total_fec_recovered_bytes: u64,
     pub total_nacks_sent: u64,
     rx_expected_shards: u64,
@@ -512,6 +557,7 @@ pub struct AdaptiveFecDecoder {
 impl AdaptiveFecDecoder {
     pub fn new(cfg: FecConfig) -> Self {
         Self {
+            reorder_grace_us: 0,
             cfg,
             blocks: BTreeMap::new(),
             highest_block_id: 0,
@@ -520,11 +566,42 @@ impl AdaptiveFecDecoder {
             total_direct_delivered: 0,
             total_fec_recovered: 0,
             total_xor_fast_recovered: 0,
+            total_rs_decodes: 0,
             total_fec_recovered_bytes: 0,
             total_nacks_sent: 0,
             rx_expected_shards: 0,
             rx_arrived_shards: 0,
         }
+    }
+
+    fn account_block_loss(
+        rx_expected_shards: &mut u64,
+        rx_arrived_shards: &mut u64,
+        blk: &mut RxBlockState,
+    ) {
+        if blk.loss_accounted {
+            return;
+        }
+        blk.loss_accounted = true;
+        if *rx_expected_shards >= 512 {
+            *rx_expected_shards /= 2;
+            *rx_arrived_shards /= 2;
+        }
+        let k_u64 = blk.k as u64;
+        let arrived_u64 = u64::from(blk.received_orig_mask.count_ones()).min(k_u64);
+        *rx_expected_shards += k_u64;
+        *rx_arrived_shards += arrived_u64;
+    }
+
+    /// Returns the lowest `block_id` still awaiting completion in the receive window,
+    /// allowing the sender to prune older completed blocks from `AdaptiveFecEncoder::history`.
+    pub fn min_incomplete_block_id(&self) -> u32 {
+        for (&bid, blk) in &self.blocks {
+            if !blk.completed {
+                return bid;
+            }
+        }
+        self.highest_block_id.saturating_add(1)
     }
 
     pub fn observed_wire_loss_permille(&mut self) -> u16 {
@@ -571,6 +648,8 @@ impl AdaptiveFecDecoder {
                         last_nack_us: None,
                         in_flight_requested: 0,
                         completed: false,
+                        loss_accounted: false,
+                        received_orig_mask: 0,
                         emitted_mask: 0,
                         originals: BTreeMap::new(),
                         recoveries: BTreeMap::new(),
@@ -585,24 +664,16 @@ impl AdaptiveFecDecoder {
 
         while self.blocks.len() >= self.cfg.rx_window_blocks && !self.blocks.contains_key(&block_id)
         {
-            if let Some((&oldest_id, oldest_blk)) = self.blocks.iter().next() {
-                if !oldest_blk.completed && oldest_blk.padded_len == 0 {
-                    self.rx_expected_shards += oldest_blk.k as u64;
-                }
-                self.blocks.remove(&oldest_id);
-            } else {
+            let Some(&oldest_id) = self.blocks.keys().next() else {
                 break;
+            };
+            if let Some(mut oldest_blk) = self.blocks.remove(&oldest_id) {
+                Self::account_block_loss(
+                    &mut self.rx_expected_shards,
+                    &mut self.rx_arrived_shards,
+                    &mut oldest_blk,
+                );
             }
-        }
-
-        let is_first_arrival_for_block =
-            self.blocks.get(&block_id).is_none_or(|b| b.padded_len == 0);
-        if is_first_arrival_for_block {
-            if self.rx_expected_shards >= 256 {
-                self.rx_expected_shards /= 2;
-                self.rx_arrived_shards /= 2;
-            }
-            self.rx_expected_shards += (k_usize + m_usize) as u64;
         }
 
         let blk = self.blocks.entry(block_id).or_insert_with(|| RxBlockState {
@@ -613,6 +684,8 @@ impl AdaptiveFecDecoder {
             last_nack_us: None,
             in_flight_requested: 0,
             completed: false,
+            loss_accounted: false,
+            received_orig_mask: 0,
             emitted_mask: 0,
             originals: BTreeMap::new(),
             recoveries: BTreeMap::new(),
@@ -624,8 +697,18 @@ impl AdaptiveFecDecoder {
             blk.padded_len = orig_len as usize;
         }
         if m_usize > blk.max_m_seen {
-            self.rx_expected_shards += (m_usize - blk.max_m_seen) as u64;
             blk.max_m_seen = m_usize;
+        }
+
+        if idx < blk.k && idx < 128 && !is_xor_shard {
+            blk.received_orig_mask |= 1u128 << idx;
+            if !blk.loss_accounted && blk.received_orig_mask.count_ones() as usize >= blk.k {
+                Self::account_block_loss(
+                    &mut self.rx_expected_shards,
+                    &mut self.rx_arrived_shards,
+                    blk,
+                );
+            }
         }
 
         if blk.completed {
@@ -635,19 +718,36 @@ impl AdaptiveFecDecoder {
         let mut newly_delivered = Vec::new();
         if is_xor_shard {
             if blk.xor_parity.is_none() && shard_data.len() == blk.padded_len {
-                self.rx_arrived_shards += 1;
                 blk.xor_parity = Some(shard_data);
             }
         } else if idx < k_usize {
-            if !blk.originals.contains_key(&idx) {
-                self.rx_arrived_shards += 1;
-                let bit = 1u128 << (idx.min(127));
-                if (blk.emitted_mask & bit) == 0 {
-                    blk.emitted_mask |= bit;
-                    self.total_direct_delivered += 1;
+            let bit = 1u128 << (idx.min(127));
+            let already_seen = (blk.emitted_mask & bit) != 0 || blk.originals.contains_key(&idx);
+            if !already_seen {
+                blk.emitted_mask |= bit;
+                self.total_direct_delivered += 1;
+                let all_originals_present =
+                    (blk.received_orig_mask.count_ones() as usize) >= k_usize;
+                let no_parity_expected = blk.max_m_seen == 0 && blk.xor_parity.is_none();
+                if k_usize == 1 || no_parity_expected || all_originals_present {
+                    // Zero-clone move: block either uses M=0 or just completed all K originals!
+                    newly_delivered.push(shard_data);
+                    if all_originals_present {
+                        Self::account_block_loss(
+                            &mut self.rx_expected_shards,
+                            &mut self.rx_arrived_shards,
+                            blk,
+                        );
+                        blk.completed = true;
+                        blk.originals.clear();
+                        blk.recoveries.clear();
+                        blk.xor_parity = None;
+                        return Ok(newly_delivered);
+                    }
+                } else {
                     newly_delivered.push(shard_data.clone());
+                    blk.originals.insert(idx, shard_data);
                 }
-                blk.originals.insert(idx, shard_data);
             }
         } else {
             let rec_idx = idx - k_usize;
@@ -655,13 +755,17 @@ impl AdaptiveFecDecoder {
                 && !blk.recoveries.contains_key(&rec_idx)
                 && shard_data.len() == blk.padded_len
             {
-                self.rx_arrived_shards += 1;
                 blk.in_flight_requested = blk.in_flight_requested.saturating_sub(1);
                 blk.recoveries.insert(rec_idx, shard_data);
             }
         }
 
         if blk.originals.len() == k_usize {
+            Self::account_block_loss(
+                &mut self.rx_expected_shards,
+                &mut self.rx_arrived_shards,
+                blk,
+            );
             blk.completed = true;
             blk.originals.clear();
             blk.recoveries.clear();
@@ -669,7 +773,67 @@ impl AdaptiveFecDecoder {
             return Ok(newly_delivered);
         }
 
+        if blk.k > 1 && self.reorder_grace_us > 0 {
+            let age_us = now_us.saturating_sub(blk.first_seen_us);
+            if age_us < self.reorder_grace_us {
+                return Ok(newly_delivered);
+            }
+        }
+
+        newly_delivered.extend(self.recover_block(block_id)?);
+        Ok(newly_delivered)
+    }
+
+    /// Executes deferred XOR / Reed-Solomon recoveries whose `reorder_grace_us` window has elapsed,
+    /// and matures wire-loss accounting for incomplete blocks older than the reorder + NACK grace window.
+    pub fn poll_recovery(&mut self, now_us: u64) -> Result<Vec<Vec<u8>>, FecError> {
+        let maturity_us = self.reorder_grace_us.saturating_add(self.cfg.nack_grace_us);
+        let mut due_ids = Vec::new();
+        for (&bid, blk) in &mut self.blocks {
+            let age = now_us.saturating_sub(blk.first_seen_us);
+            if !blk.loss_accounted
+                && age >= maturity_us
+                && (bid < self.highest_block_id || age >= maturity_us * 2)
+            {
+                Self::account_block_loss(
+                    &mut self.rx_expected_shards,
+                    &mut self.rx_arrived_shards,
+                    blk,
+                );
+            }
+            if !blk.completed
+                && blk.k > 1
+                && blk.padded_len >= 2
+                && age >= self.reorder_grace_us
+                && ((blk.originals.len() + 1 == blk.k && blk.xor_parity.is_some())
+                    || (blk.originals.len() + blk.recoveries.len() >= blk.k))
+            {
+                due_ids.push(bid);
+            }
+        }
+        let mut out = Vec::new();
+        for bid in due_ids {
+            out.extend(self.recover_block(bid)?);
+        }
+        Ok(out)
+    }
+
+    fn recover_block(&mut self, block_id: u32) -> Result<Vec<Vec<u8>>, FecError> {
+        let mut newly_delivered = Vec::new();
+        let Some(blk) = self.blocks.get_mut(&block_id) else {
+            return Ok(newly_delivered);
+        };
+        if blk.completed {
+            return Ok(newly_delivered);
+        }
+        let k_usize = blk.k;
+
         if blk.k > 1 && blk.originals.len() + 1 == k_usize && blk.xor_parity.is_some() {
+            Self::account_block_loss(
+                &mut self.rx_expected_shards,
+                &mut self.rx_arrived_shards,
+                blk,
+            );
             let padded_len = blk.padded_len;
             if let Some(mut restored) = blk.xor_parity.take() {
                 let mut missing_idx = 0usize;
@@ -708,6 +872,11 @@ impl AdaptiveFecDecoder {
         }
 
         if blk.originals.len() + blk.recoveries.len() >= k_usize && blk.padded_len >= 2 {
+            Self::account_block_loss(
+                &mut self.rx_expected_shards,
+                &mut self.rx_arrived_shards,
+                blk,
+            );
             let padded_len = blk.padded_len;
             if blk.k == 1 {
                 if let Some((_, rec_bytes)) = blk.recoveries.iter().next() {
@@ -722,6 +891,7 @@ impl AdaptiveFecDecoder {
                     }
                 }
             } else {
+                self.total_rs_decodes += 1;
                 if self.pad_scratch.len() < padded_len {
                     self.pad_scratch.resize(padded_len, 0);
                 }
@@ -793,6 +963,8 @@ impl AdaptiveFecDecoder {
                     last_nack_us: None,
                     in_flight_requested: 0,
                     completed: false,
+                    loss_accounted: false,
+                    received_orig_mask: 0,
                     emitted_mask: 0,
                     originals: BTreeMap::new(),
                     recoveries: BTreeMap::new(),
@@ -806,6 +978,7 @@ impl AdaptiveFecDecoder {
     pub fn poll_nacks(&mut self, now_us: u64) -> Vec<Frame> {
         let mut nacks = Vec::new();
         let highest = self.highest_block_id;
+        let eff_grace_us = self.cfg.nack_grace_us.max(self.reorder_grace_us);
         for (&blk_id, blk) in &mut self.blocks {
             if blk.completed {
                 continue;
@@ -813,10 +986,17 @@ impl AdaptiveFecDecoder {
             let newer_block_seen = blk_id < highest;
             let age_us = now_us.saturating_sub(blk.first_seen_us);
             let grace_expired = if newer_block_seen {
-                age_us >= self.cfg.nack_grace_us
+                age_us >= eff_grace_us
             } else {
-                age_us >= self.cfg.nack_grace_us * 4
+                age_us >= eff_grace_us * 3
             };
+            if grace_expired && !blk.loss_accounted {
+                Self::account_block_loss(
+                    &mut self.rx_expected_shards,
+                    &mut self.rx_arrived_shards,
+                    blk,
+                );
+            }
             if !grace_expired {
                 continue;
             }
@@ -1226,6 +1406,109 @@ mod tests {
             simd_xor_accumulate(&mut dst, &src);
             assert_eq!(dst, expected, "mismatch at len={len}");
         }
+    }
+
+    #[test]
+    fn multi_relay_reordering_reports_zero_false_loss_and_skips_unnecessary_rs_decode() {
+        let pool = PacketPool::new(256);
+        let cfg = FecConfig {
+            max_k: 8,
+            rx_window_blocks: 32,
+            ..FecConfig::default()
+        };
+        let mut enc = AdaptiveFecEncoder::new(cfg.clone(), pool, None);
+        enc.update_loss_estimate(0.20); // Force M >= 2 RS parity emission
+        let mut dec = AdaptiveFecDecoder::new(cfg);
+        dec.reorder_grace_us = 20_000; // 20ms multi-relay RTT spread grace
+
+        let mut frames = Vec::new();
+        for i in 0..8u8 {
+            frames.extend(enc.push_payload(1_000, &[i; 512]).unwrap());
+        }
+        assert!(frames.len() >= 10); // 8 originals + >=2 RS parities
+
+        // Simulate 4-relay RTT skew: deliver RS parity shards + 6 originals at t=5ms,
+        // and the delayed 2 originals from slower relay at t=14ms (within 20ms grace)!
+        let mut delivered = Vec::new();
+        for f in frames.iter().skip(2) {
+            if let Frame::FecShard {
+                block_id,
+                k,
+                m,
+                shard_idx,
+                orig_len,
+                shard_data,
+            } = f.clone()
+            {
+                delivered.extend(
+                    dec.on_shard(5_000, block_id, k, m, shard_idx, orig_len, shard_data)
+                        .unwrap(),
+                );
+            }
+        }
+        // Must NOT have wasted CPU on RS matrix inversion while within reorder_grace_us!
+        assert_eq!(dec.total_rs_decodes, 0);
+        for f in frames.iter().take(2) {
+            if let Frame::FecShard {
+                block_id,
+                k,
+                m,
+                shard_idx,
+                orig_len,
+                shard_data,
+            } = f.clone()
+            {
+                delivered.extend(
+                    dec.on_shard(14_000, block_id, k, m, shard_idx, orig_len, shard_data)
+                        .unwrap(),
+                );
+            }
+        }
+        assert_eq!(delivered.len(), 8);
+        assert_eq!(dec.total_rs_decodes, 0);
+        // Zero false wire loss despite out-of-order arrivals and unused RS parity shards!
+        assert_eq!(dec.observed_wire_loss_permille(), 0);
+    }
+
+    #[test]
+    fn deferred_rs_decodes_on_deadline_when_originals_truly_lost() {
+        let pool = PacketPool::new(256);
+        let cfg = FecConfig {
+            max_k: 8,
+            ..FecConfig::default()
+        };
+        let mut enc = AdaptiveFecEncoder::new(cfg.clone(), pool, None);
+        enc.update_loss_estimate(0.25);
+        let mut dec = AdaptiveFecDecoder::new(cfg);
+        dec.reorder_grace_us = 15_000;
+
+        let mut frames = Vec::new();
+        for i in 0..8u8 {
+            frames.extend(enc.push_payload(1_000, &[i + 1; 400]).unwrap());
+        }
+        // Drop first 2 originals permanently
+        let mut delivered = Vec::new();
+        for f in frames.into_iter().skip(2) {
+            if let Frame::FecShard {
+                block_id,
+                k,
+                m,
+                shard_idx,
+                orig_len,
+                shard_data,
+            } = f
+            {
+                delivered.extend(
+                    dec.on_shard(5_000, block_id, k, m, shard_idx, orig_len, shard_data)
+                        .unwrap(),
+                );
+            }
+        }
+        assert_eq!(delivered.len(), 6);
+        assert_eq!(dec.poll_recovery(19_999).unwrap().len(), 0);
+        delivered.extend(dec.poll_recovery(20_000).unwrap());
+        assert_eq!(delivered.len(), 8);
+        assert_eq!(dec.total_rs_decodes, 1);
     }
 
     #[test]

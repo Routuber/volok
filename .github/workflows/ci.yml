@@ -1,4 +1,4 @@
-name: Volok CI & 20-Gate Network Stress Lab
+name: Volok CI & 28-Gate Network Stress Lab
 
 on:
   push:
@@ -21,11 +21,11 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps
-      - name: Release Unit, Proptest & Fuzz Suite (33 tests)
+      - name: Release Unit, Proptest & Fuzz Suite (36 tests)
         env:
           RUSTFLAGS: "-C target-cpu=native"
         run: cargo test --workspace --release
-      - name: 20-Gate Cascade, Wire-Framing, UDP Gaming & Mobile Soak Suite
+      - name: 28-Gate Cascade, Smart-Multipath, Router-BDP, TPROXY & Gaming Soak Suite
         env:
           RUSTFLAGS: "-C target-cpu=native"
         run: cargo run --release -p volok-soak-runner -- --all --json-out volok_soak_report.json
