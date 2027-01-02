@@ -1635,7 +1635,7 @@ pub fn run_isp_token_bucket_policer(seed: u64) -> IspPolicerReport {
         policer_tokens =
             (policer_tokens + (dt as f64) * policer_rate_bytes_per_us).min(policer_bucket_max);
 
-        if now_us <= sim_duration_us && (now_us % 1_000 == 0) {
+        if now_us <= sim_duration_us && now_us.is_multiple_of(1_000) {
             for s in 0..4 {
                 let _ = client.send_stream_data(now_us, (s + 1) as u32, &chunk, false);
             }
@@ -2137,7 +2137,7 @@ pub fn run_competitive_udp_gaming_under_bulk_tcp(seed: u64) -> UdpGamingArenaRep
     for now_us in (step_us..=sim_duration_us + 150_000).step_by(step_us as usize) {
         if now_us <= sim_duration_us {
             // 1. Saturate session with 32 concurrent bulk Split-TCP streams every 2ms (~49 Mbps bulk load!)
-            if now_us % 2_000 == 0 {
+            if now_us.is_multiple_of(2_000) {
                 for sid_idx in 0..12u32 {
                     let sid = ((now_us / 2_000) as u32 + sid_idx) % 32 + 1;
                     let _ = client.send_stream_data(now_us, sid, &bulk_chunk, false);

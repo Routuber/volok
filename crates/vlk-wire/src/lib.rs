@@ -91,7 +91,7 @@ pub fn select_rotating_sni(path_id: u8, hop_generation: u32, custom_pool: &[Stri
 #[inline]
 pub fn randomized_quic_initial_len(seed: u64) -> usize {
     let mut len = QUIC_INITIAL_MIN_LEN + ((seed as usize) % 49);
-    if len % 16 == 0 {
+    if len.is_multiple_of(16) {
         len = if len + 3 <= QUIC_INITIAL_MAX_COMPACT_LEN {
             len + 3
         } else {
@@ -150,7 +150,9 @@ pub fn random_initial_datagram_target(avoid_mod16: bool) -> usize {
     let base = u64::from_le_bytes(rnd);
     for step in 0..49usize {
         let cand = QUIC_INITIAL_MIN_LEN + (((base as usize).wrapping_add(step)) % 49);
-        if !avoid_mod16 || (cand % 16 != 0 && (cand + RELAY_ENVELOPE_OVERHEAD) % 16 != 0) {
+        if !avoid_mod16
+            || (!cand.is_multiple_of(16) && !(cand + RELAY_ENVELOPE_OVERHEAD).is_multiple_of(16))
+        {
             return cand;
         }
     }
@@ -239,7 +241,7 @@ pub fn generate_calibration_train(seed: u64, count: usize) -> Vec<Vec<u8>> {
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let mut len = ((rng.next_u32() as usize) % 240) + 195 + i * 29;
-        if len % 16 == 0 {
+        if len.is_multiple_of(16) {
             len += 5;
         }
         let mut pkt = vec![0u8; len];
@@ -353,7 +355,7 @@ pub fn compile_cps_signature(
                 .strip_prefix("0x")
                 .or_else(|| hex_arg.trim().strip_prefix("0X"))
                 .unwrap_or(hex_arg.trim());
-            if clean.is_empty() || clean.len() % 2 != 0 {
+            if clean.is_empty() || !clean.len().is_multiple_of(2) {
                 return Err(WireError::InvalidCpsTemplate(
                     "odd or empty <b 0x...> hex".into(),
                 ));
@@ -829,7 +831,7 @@ impl HandshakeEnvelope {
         let mut desired_body = target_min_len
             .saturating_sub(prefix_len + 32)
             .max(raw.len() + 2 + jitter_pad);
-        if (prefix_len + 32 + desired_body) % 16 == 0 {
+        if (prefix_len + 32 + desired_body).is_multiple_of(16) {
             desired_body += 3; // Enforce `len % 16 != 0` (`S4 != 16` TLV pre-flight non-aligned invariant)
         }
 

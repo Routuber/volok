@@ -52,6 +52,7 @@ pub struct PathState {
     pub is_scout: bool,
     pub srtt_us: u64,
     pub min_rtt_us: u64,
+    pub has_rtt_sample: bool,
     pub loss_ewma: f64,
     pub tx_packets: u64,
     pub tx_packets_on_port: u64,
@@ -65,6 +66,9 @@ pub struct PathState {
     pub remote_port_offset: u16,
     pub relay_group_id: u16,
     pub sni_generation: u32,
+    pub est_bw_bps: u64,
+    bw_window_start_us: u64,
+    bw_window_acked_bytes: u64,
     wrr_credit: f64,
 }
 
@@ -77,6 +81,7 @@ impl PathState {
             is_scout: role == PathRole::Scout,
             srtt_us: 40_000,
             min_rtt_us: 40_000,
+            has_rtt_sample: false,
             loss_ewma: 0.01,
             tx_packets: 0,
             tx_packets_on_port: 0,
@@ -90,12 +95,18 @@ impl PathState {
             remote_port_offset: u16::from(path_id),
             relay_group_id: u16::from(path_id),
             sni_generation: 0,
+            est_bw_bps: 0,
+            bw_window_start_us: 0,
+            bw_window_acked_bytes: 0,
             wrr_credit: 0.0,
         }
     }
 
     #[inline]
     pub fn health_weight(&self) -> f64 {
+        if self.consecutive_probe_losses >= 3 {
+            return 1e-6 / (f64::from(self.consecutive_probe_losses));
+        }
         let survival = (1.0 - self.loss_ewma).clamp(0.02, 1.0);
         let rtt_ms = ((self.srtt_us as f64) / 1000.0).clamp(2.0, 2000.0);
         let penalty = if self.loss_ewma > 0.20 { 0.03 } else { 1.0 };
@@ -161,6 +172,14 @@ impl MultipathScheduler {
     }
 
     /// Sets custom per-port proactive Make-Before-Break byte limit.
+    /// Disables autonomous sender-initiated 5-tuple port hopping (used on `volok-server` static listeners).
+    pub fn disable_proactive_port_hops(&mut self) {
+        for p in &mut self.paths {
+            p.proactive_hop_limit_bytes = u64::MAX;
+            p.proactive_hop_limit_packets = u64::MAX;
+        }
+    }
+
     pub fn set_proactive_hop_bytes(&mut self, base_bytes: u64) {
         let clean = base_bytes.max(8_192);
         for (i, p) in self.paths.iter_mut().enumerate() {
@@ -195,15 +214,157 @@ impl MultipathScheduler {
         self.paths.len()
     }
 
-    /// Returns `(max_active_srtt_us - min_active_srtt_us)` across active healthy paths so
-    /// FEC reorder grace and NACK timers adapt automatically to heterogeneous multi-relay RTT spread.
+    /// Returns `true` when `path_id` has failed `>= 3` consecutive health probes without any intervening ACK.
+    #[inline]
+    pub fn is_path_unreachable(&self, path_id: u8) -> bool {
+        self.paths
+            .iter()
+            .any(|p| p.path_id == path_id && p.consecutive_probe_losses >= 3)
+    }
+
+    #[inline]
+    fn fast_tier_min_rtt_anchor_us(&self) -> Option<u64> {
+        let any_measured = self.paths.iter().any(|p| {
+            p.role == PathRole::Active
+                && p.has_rtt_sample
+                && p.loss_ewma < 0.03
+                && p.consecutive_probe_losses == 0
+        });
+        self.paths
+            .iter()
+            .filter(|p| {
+                p.role == PathRole::Active
+                    && (!any_measured || p.has_rtt_sample)
+                    && p.loss_ewma < 0.03
+                    && p.consecutive_probe_losses == 0
+            })
+            .map(|p| {
+                if p.has_rtt_sample {
+                    p.min_rtt_us
+                } else {
+                    p.srtt_us
+                }
+            })
+            .min()
+    }
+
+    #[inline]
+    fn is_in_fast_tier(p: &PathState, best_min_rtt: Option<u64>) -> bool {
+        let Some(anchor) = best_min_rtt else {
+            return true;
+        };
+        let prop_rtt = if p.has_rtt_sample {
+            p.min_rtt_us
+        } else {
+            p.srtt_us
+        };
+        prop_rtt <= anchor.saturating_add(8_000)
+    }
+
+    /// Returns `true` when intra-stream packets are actively striped across 2 or more paths.
+    #[inline]
+    pub fn is_multi_path_striping_active(&self) -> bool {
+        match self.mode {
+            MultipathMode::SingleBestPath | MultipathMode::FlowBalanced => false,
+            MultipathMode::AdaptiveStriping => {
+                let anchor = self.fast_tier_min_rtt_anchor_us();
+                let any_reachable = self
+                    .paths
+                    .iter()
+                    .any(|p| p.role == PathRole::Active && p.consecutive_probe_losses < 3);
+                self.paths
+                    .iter()
+                    .filter(|p| {
+                        p.role == PathRole::Active
+                            && p.loss_ewma < 0.38
+                            && (!any_reachable || p.consecutive_probe_losses < 3)
+                            && Self::is_in_fast_tier(p, anchor)
+                    })
+                    .count()
+                    >= 2
+            }
+            MultipathMode::WeightedRoundRobin => {
+                self.paths
+                    .iter()
+                    .filter(|p| {
+                        p.role == PathRole::Active
+                            && p.loss_ewma < 0.45
+                            && p.consecutive_probe_losses < 3
+                    })
+                    .count()
+                    >= 2
+            }
+        }
+    }
+
+    /// Returns `(max_srtt_us - min_srtt_us)` strictly across paths currently eligible to stripe
+    /// intra-stream packets in the active `MultipathMode`. Prevents an idle `+30 ms` backup relay
+    /// from falsely inflating SACK packet thresholds or BBR RTT when all data stays on the fast tier.
     #[inline]
     pub fn active_rtt_spread_us(&self) -> u64 {
+        match self.mode {
+            MultipathMode::SingleBestPath | MultipathMode::FlowBalanced => 0,
+            MultipathMode::AdaptiveStriping => {
+                let anchor = self.fast_tier_min_rtt_anchor_us();
+                let any_reachable = self
+                    .paths
+                    .iter()
+                    .any(|p| p.role == PathRole::Active && p.consecutive_probe_losses < 3);
+                let mut min_rtt = u64::MAX;
+                let mut max_rtt = 0u64;
+                let mut count = 0usize;
+                for p in &self.paths {
+                    if p.role != PathRole::Active || p.loss_ewma >= 0.45 {
+                        continue;
+                    }
+                    if any_reachable && p.consecutive_probe_losses >= 3 {
+                        continue;
+                    }
+                    if !Self::is_in_fast_tier(p, anchor) {
+                        continue;
+                    }
+                    min_rtt = min_rtt.min(p.srtt_us);
+                    max_rtt = max_rtt.max(p.srtt_us);
+                    count += 1;
+                }
+                if count <= 1 || max_rtt <= min_rtt {
+                    0
+                } else {
+                    max_rtt - min_rtt
+                }
+            }
+            MultipathMode::WeightedRoundRobin => {
+                let mut min_rtt = u64::MAX;
+                let mut max_rtt = 0u64;
+                let mut count = 0usize;
+                for p in &self.paths {
+                    if p.role == PathRole::Active
+                        && p.loss_ewma < 0.45
+                        && p.consecutive_probe_losses < 3
+                    {
+                        min_rtt = min_rtt.min(p.srtt_us);
+                        max_rtt = max_rtt.max(p.srtt_us);
+                        count += 1;
+                    }
+                }
+                if count <= 1 || max_rtt <= min_rtt {
+                    0
+                } else {
+                    max_rtt - min_rtt
+                }
+            }
+        }
+    }
+
+    /// Returns full RTT spread (`max_srtt - min_srtt`) across all probe-reachable active paths,
+    /// used by the receiver's `AdaptiveFecDecoder::reorder_grace_us` regardless of local `MultipathMode`.
+    #[inline]
+    pub fn max_reachable_rtt_spread_us(&self) -> u64 {
         let mut min_rtt = u64::MAX;
         let mut max_rtt = 0u64;
         let mut count = 0usize;
         for p in &self.paths {
-            if p.role == PathRole::Active && p.loss_ewma < 0.45 {
+            if p.role == PathRole::Active && p.loss_ewma < 0.45 && p.consecutive_probe_losses < 3 {
                 min_rtt = min_rtt.min(p.srtt_us);
                 max_rtt = max_rtt.max(p.srtt_us);
                 count += 1;
@@ -216,14 +377,35 @@ impl MultipathScheduler {
         }
     }
 
-    /// Returns maximum `srtt_us` among currently active paths (`40_000` fallback).
+    /// Returns maximum `srtt_us` among currently eligible data-carrying active paths (`40_000` fallback).
     #[inline]
     pub fn max_active_srtt_us(&self) -> u64 {
+        let anchor = if self.mode == MultipathMode::AdaptiveStriping {
+            self.fast_tier_min_rtt_anchor_us()
+        } else {
+            None
+        };
+        let any_reachable = self
+            .paths
+            .iter()
+            .any(|p| p.role == PathRole::Active && p.consecutive_probe_losses < 3);
         self.paths
             .iter()
-            .filter(|p| p.role == PathRole::Active)
+            .filter(|p| {
+                p.role == PathRole::Active
+                    && (!any_reachable || p.consecutive_probe_losses < 3)
+                    && (self.mode != MultipathMode::AdaptiveStriping
+                        || Self::is_in_fast_tier(p, anchor))
+            })
             .map(|p| p.srtt_us)
             .max()
+            .or_else(|| {
+                self.paths
+                    .iter()
+                    .filter(|p| !any_reachable || p.consecutive_probe_losses < 3)
+                    .map(|p| p.srtt_us)
+                    .max()
+            })
             .unwrap_or(40_000)
             .max(1_000)
     }
@@ -257,21 +439,96 @@ impl MultipathScheduler {
 
     /// Updates per-path `loss_ewma` directly from settled data-plane packet outcomes (`Acked` vs `Lost`),
     /// enabling sub-RTT failover away from degraded relays even when small 160B probes pass!
+    /// Reverses a prior false `Lost` penalty when a delayed packet on a lower-bandwidth path
+    /// subsequently arrives and is genuinely acknowledged (`RFC 9002 §6.2` spurious loss detection).
     #[inline]
+    pub fn undo_spurious_data_loss(&mut self, path_id: u8) {
+        if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == path_id) {
+            p.acked_packets += 1;
+            if p.consecutive_probe_losses < 3 {
+                p.consecutive_probe_losses = 0;
+            }
+            p.loss_ewma = ((p.loss_ewma - 0.025).max(0.0) * 0.95).clamp(0.0, 0.99);
+        }
+    }
+
     pub fn record_data_packet_outcome(&mut self, path_id: u8, delivered: bool) {
         if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == path_id) {
             if delivered {
                 p.acked_packets += 1;
+                if p.consecutive_probe_losses < 3 {
+                    p.consecutive_probe_losses = 0;
+                }
                 p.loss_ewma *= 0.985;
             } else {
-                p.loss_ewma = (p.loss_ewma * 0.975 + 0.025).min(1.0);
+                p.loss_ewma = (p.loss_ewma * 0.975 + 0.025).min(0.99);
             }
+        }
+    }
+
+    /// Updates per-path delivery bandwidth (`est_bw_bps`) from settled acknowledged wire bytes on `path_id`,
+    /// allowing `AdaptiveStriping` (`ETT`) to proportion traffic across equal-RTT relays of unequal bandwidth!
+    #[inline]
+    pub fn record_data_acked_bytes(&mut self, now_us: u64, path_id: u8, acked_wire_bytes: u64) {
+        if acked_wire_bytes == 0 {
+            return;
+        }
+        let q_bytes = self
+            .paths
+            .iter()
+            .position(|p| p.path_id == path_id)
+            .and_then(|idx| self.path_queued_bytes.get(idx).copied())
+            .unwrap_or(0);
+        if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == path_id) {
+            if p.bw_window_start_us == 0 || now_us.saturating_sub(p.bw_window_start_us) > 250_000 {
+                p.bw_window_start_us = now_us;
+                p.bw_window_acked_bytes = acked_wire_bytes;
+                return;
+            }
+            p.bw_window_acked_bytes = p.bw_window_acked_bytes.saturating_add(acked_wire_bytes);
+            let dt = now_us.saturating_sub(p.bw_window_start_us);
+            if dt >= 20_000 && p.bw_window_acked_bytes >= 4_000 {
+                let sample_bps =
+                    ((u128::from(p.bw_window_acked_bytes) * 1_000_000) / u128::from(dt)) as u64;
+                let path_saturated =
+                    q_bytes >= 3_072 || p.srtt_us > p.min_rtt_us.saturating_add(8_000);
+                p.est_bw_bps = if p.est_bw_bps == 0 {
+                    sample_bps
+                } else if sample_bps >= p.est_bw_bps {
+                    (p.est_bw_bps * 3 + sample_bps * 5) / 8
+                } else if path_saturated {
+                    (p.est_bw_bps * 5 + sample_bps * 3) / 8
+                } else {
+                    p.est_bw_bps
+                };
+                p.bw_window_start_us = now_us;
+                p.bw_window_acked_bytes = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn effective_path_bw_bps(&self, idx: usize, total_btl_bw_bps: u64, eligible_cnt: u64) -> u64 {
+        let ceiling = total_btl_bw_bps.max(2_500_000);
+        let fallback_share = (total_btl_bw_bps / eligible_cnt.max(1)).max(1_250_000);
+        let raw = self.paths.get(idx).map_or(0, |p| p.est_bw_bps);
+        if raw > 0 {
+            raw.clamp(250_000, ceiling)
+        } else {
+            fallback_share
         }
     }
 
     /// Returns the observed EWMA packet loss `[0.0 .. 1.0]` for a specific `path_id`,
     /// allowing `TransportSession` to make per-path FEC vs direct-STREAM decisions!
     #[inline]
+    pub fn path_srtt_us(&self, path_id: u8) -> u64 {
+        self.paths
+            .iter()
+            .find(|p| p.path_id == path_id)
+            .map_or(40_000, |p| p.srtt_us)
+    }
+
     pub fn path_loss_ewma(&self, path_id: u8) -> f64 {
         self.paths
             .iter()
@@ -279,8 +536,9 @@ impl MultipathScheduler {
             .map_or(0.0, |p| p.loss_ewma)
     }
 
-    /// Drains virtual per-path queued byte estimators at `total_btl_bw_bps` so `AdaptiveStriping`
-    /// predicts each candidate relay's Exact Arrival Time (`ETT_us = srtt/2 + queue_bytes / path_bw`).
+    /// Drains virtual per-path queued byte estimators at each path's own measured `est_bw_bps`
+    /// (falling back to `total_btl_bw_bps / eligible_paths`) so `AdaptiveStriping` accurately models
+    /// relays with identical latency (`SRTT`) and strongly differing bottleneck capacities.
     pub fn decay_path_queues(&mut self, now_us: u64, total_btl_bw_bps: u64) {
         if self.last_queue_decay_us == 0 {
             self.last_queue_decay_us = now_us;
@@ -291,17 +549,22 @@ impl MultipathScheduler {
             return;
         }
         self.last_queue_decay_us = now_us;
-        let active_cnt = self
+        let anchor = self.fast_tier_min_rtt_anchor_us();
+        let eligible_cnt = self
             .paths
             .iter()
-            .filter(|p| p.role == PathRole::Active && p.loss_ewma < 0.40)
+            .filter(|p| {
+                p.role == PathRole::Active
+                    && p.consecutive_probe_losses < 3
+                    && p.loss_ewma < 0.40
+                    && Self::is_in_fast_tier(p, anchor)
+            })
             .count()
             .max(1) as u64;
-        let _ = active_cnt;
-        let per_path_bw = total_btl_bw_bps.max(2_500_000);
-        let drained = ((u128::from(per_path_bw) * u128::from(dt_us)) / 1_000_000) as u64;
-        for q in &mut self.path_queued_bytes {
-            *q = q.saturating_sub(drained);
+        for idx in 0..self.path_queued_bytes.len() {
+            let path_bw = self.effective_path_bw_bps(idx, total_btl_bw_bps, eligible_cnt);
+            let drained = ((u128::from(path_bw) * u128::from(dt_us)) / 1_000_000) as u64;
+            self.path_queued_bytes[idx] = self.path_queued_bytes[idx].saturating_sub(drained);
         }
     }
 
@@ -430,36 +693,56 @@ impl MultipathScheduler {
                 //    or `consecutive_probe_losses >= 1`). This prevents single-stream packet reordering and TBF
                 //    repair storms when fast and slow relays share a common downstream bottleneck!
 
-                let min_fast_srtt = self
+                let fast_anchor = self.fast_tier_min_rtt_anchor_us();
+                let any_reachable_active = self
+                    .paths
+                    .iter()
+                    .any(|p| p.role == PathRole::Active && p.consecutive_probe_losses < 3);
+                let any_healthy_loss = self.paths.iter().any(|p| {
+                    p.role == PathRole::Active
+                        && p.consecutive_probe_losses < 3
+                        && p.loss_ewma < 0.38
+                });
+                let eligible_cnt = self
                     .paths
                     .iter()
                     .filter(|p| {
                         p.role == PathRole::Active
-                            && p.loss_ewma < 0.03
-                            && p.consecutive_probe_losses == 0
+                            && (!any_reachable_active || p.consecutive_probe_losses < 3)
+                            && (!any_healthy_loss || p.loss_ewma < 0.38)
+                            && Self::is_in_fast_tier(p, fast_anchor)
                     })
-                    .map(|p| p.srtt_us)
-                    .min();
-                let fast_srtt_ceiling = min_fast_srtt.map(|m| m.saturating_add(8_000));
-                let per_path_bw = total_btl_bw_bps.max(2_500_000);
+                    .count()
+                    .max(1) as u64;
 
                 let mut best_idx: Option<usize> = None;
                 let mut best_ett_us = u64::MAX;
                 for (idx, p) in self.paths.iter().enumerate() {
-                    if p.role != PathRole::Active || p.loss_ewma >= 0.38 {
+                    if p.role != PathRole::Active {
                         continue;
                     }
-                    if let Some(ceil_us) = fast_srtt_ceiling {
-                        if p.srtt_us > ceil_us {
-                            continue;
-                        }
+                    if any_reachable_active && p.consecutive_probe_losses >= 3 {
+                        continue;
                     }
-                    let owd_us = p.srtt_us / 2;
+                    if any_healthy_loss && p.loss_ewma >= 0.38 {
+                        continue;
+                    }
+                    if !Self::is_in_fast_tier(p, fast_anchor) {
+                        continue;
+                    }
+                    let base_rtt = if p.has_rtt_sample {
+                        p.min_rtt_us
+                    } else {
+                        p.srtt_us
+                    };
+                    let owd_us =
+                        (base_rtt / 2).saturating_add(p.srtt_us.saturating_sub(base_rtt) / 8);
                     let q_bytes = self.path_queued_bytes.get(idx).copied().unwrap_or(0);
+                    let path_bw = self.effective_path_bw_bps(idx, total_btl_bw_bps, eligible_cnt);
                     let q_delay_us =
-                        ((u128::from(q_bytes) * 1_000_000) / u128::from(per_path_bw)) as u64;
+                        ((u128::from(q_bytes) * 1_000_000) / u128::from(path_bw)) as u64;
                     let loss_pen_us = (p.loss_ewma * 120_000.0) as u64
-                        + u64::from(p.consecutive_probe_losses) * 20_000;
+                        + u64::from(p.consecutive_probe_losses) * 45_000;
                     let ett_us = owd_us
                         .saturating_add(q_delay_us)
                         .saturating_add(loss_pen_us);
@@ -553,27 +836,41 @@ impl MultipathScheduler {
 
     #[inline]
     fn gaming_quality_cost(p: &PathState) -> f64 {
+        let unreachable_pen = if p.consecutive_probe_losses >= 3 {
+            1_000_000.0 * f64::from(p.consecutive_probe_losses)
+        } else {
+            0.0
+        };
         let survival = (1.0 - p.loss_ewma).clamp(0.05, 1.0);
         let rtt_ms = (p.srtt_us as f64 / 1000.0).clamp(1.0, 2000.0);
-        let loss_penalty_ms = p.loss_ewma * 450.0 + f64::from(p.consecutive_probe_losses) * 35.0;
-        (rtt_ms + loss_penalty_ms) / (survival * survival)
+        let loss_penalty_ms = p.loss_ewma * 450.0 + f64::from(p.consecutive_probe_losses) * 65.0;
+        unreachable_pen + (rtt_ms + loss_penalty_ms) / (survival * survival)
     }
 
     /// Selects a **single sticky, lowest-RTT / lowest-loss primary route** for `GamingFastLane`
-    /// with anti-flap hysteresis!
-    ///
-    /// Unlike bulk `Split-TCP` (which uses WRR `select_tx_path()` across all relays to sum bandwidth),
-    /// competitive UDP games (`CS2`, `Valorant`, `Discord Voice`) MUST NOT round-robin across relays
-    /// of different RTTs (which would oscillate ping every tick). Instead:
-    /// 1. Primary game packets stay pinned to the single best route (`0.0 ms` multi-path ping jitter!).
-    /// 2. Switching occurs immediately if the pinned route degrades (`loss_ewma >= 0.08` or `>= 2` lost probes),
-    ///    or if another route proves `>= 15%` AND `>= 5 ms` faster.
+    /// with anti-flap hysteresis, strictly preferring probe-reachable paths (`consecutive_probe_losses < 3`)!
     pub fn select_sticky_best_gaming_path(&mut self) -> u8 {
         let best_candidate = self
             .paths
             .iter()
-            .filter(|p| p.role == PathRole::Active)
+            .filter(|p| p.role == PathRole::Active && p.consecutive_probe_losses < 3)
             .min_by(|a, b| Self::gaming_quality_cost(a).total_cmp(&Self::gaming_quality_cost(b)))
+            .or_else(|| {
+                self.paths
+                    .iter()
+                    .filter(|p| p.consecutive_probe_losses < 3)
+                    .min_by(|a, b| {
+                        Self::gaming_quality_cost(a).total_cmp(&Self::gaming_quality_cost(b))
+                    })
+            })
+            .or_else(|| {
+                self.paths
+                    .iter()
+                    .filter(|p| p.role == PathRole::Active)
+                    .min_by(|a, b| {
+                        Self::gaming_quality_cost(a).total_cmp(&Self::gaming_quality_cost(b))
+                    })
+            })
             .or_else(|| {
                 self.paths.iter().min_by(|a, b| {
                     Self::gaming_quality_cost(a).total_cmp(&Self::gaming_quality_cost(b))
@@ -615,6 +912,66 @@ impl MultipathScheduler {
             self.gaming_route_switches += 1;
         }
         best_id
+    }
+
+    /// Selects a reachable path for ARQ/PTO gap retransmission: uses the primary best path on the
+    /// first attempt, and rotates across all surviving probe-reachable (`consecutive_probe_losses < 3`)
+    /// paths on subsequent retries (`attempt >= 2`) so an unprobed blackhole never stalls tail recovery.
+    pub fn select_healthy_retransmit_path_for_stream(
+        &mut self,
+        now_us: u64,
+        stream_id: Option<u32>,
+        attempt: u32,
+        est_pkt_bytes: usize,
+        total_btl_bw_bps: u64,
+    ) -> u8 {
+        if attempt <= 1
+            && matches!(
+                self.mode,
+                MultipathMode::FlowBalanced | MultipathMode::SingleBestPath
+            )
+        {
+            return self.select_tx_path_for_stream(
+                now_us,
+                stream_id,
+                est_pkt_bytes,
+                total_btl_bw_bps,
+            );
+        }
+        self.select_healthy_retransmit_path(attempt)
+    }
+
+    pub fn select_healthy_retransmit_path(&mut self, attempt: u32) -> u8 {
+        if attempt <= 1 {
+            return self.select_tx_path();
+        }
+        let reachable: Vec<u8> = self
+            .paths
+            .iter()
+            .filter(|p| p.role == PathRole::Active && p.consecutive_probe_losses < 3)
+            .map(|p| p.path_id)
+            .collect();
+        if !reachable.is_empty() {
+            let pid = reachable[(attempt as usize) % reachable.len()];
+            if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == pid) {
+                p.tx_packets += 1;
+            }
+            return pid;
+        }
+        let any_reach: Vec<u8> = self
+            .paths
+            .iter()
+            .filter(|p| p.consecutive_probe_losses < 3)
+            .map(|p| p.path_id)
+            .collect();
+        if !any_reach.is_empty() {
+            let pid = any_reach[(attempt as usize) % any_reach.len()];
+            if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == pid) {
+                p.tx_packets += 1;
+            }
+            return pid;
+        }
+        self.select_tx_path()
     }
 
     /// Selects the second-best route (strictly preferring an `Active` path on a **physically distinct
@@ -771,14 +1128,21 @@ impl MultipathScheduler {
     pub fn on_path_probe_ack(&mut self, path_id: u8, rtt_us: u64) {
         if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == path_id) {
             let clamped_rtt = rtt_us.clamp(500, 5_000_000);
-            if p.acked_packets == 0 {
-                p.srtt_us = clamped_rtt;
-                p.min_rtt_us = clamped_rtt;
-            } else {
+            if p.has_rtt_sample {
                 p.srtt_us = ((p.srtt_us * 7) + clamped_rtt) / 8;
                 p.min_rtt_us = p.min_rtt_us.min(clamped_rtt);
+            } else {
+                p.has_rtt_sample = true;
+                p.srtt_us = clamped_rtt;
+                p.min_rtt_us = clamped_rtt;
             }
-            p.loss_ewma = (p.loss_ewma * 0.86).clamp(0.0, 0.99);
+            if p.consecutive_probe_losses >= 3 {
+                // Path just healed from a full outage: drop loss_ewma below the 0.38 exclusion cliff
+                // while retaining a cautious 0.16 ETT penalty until data ACKs confirm clean capacity!
+                p.loss_ewma = p.loss_ewma.min(0.16);
+            } else {
+                p.loss_ewma = (p.loss_ewma * 0.86).clamp(0.0, 0.99);
+            }
             p.acked_packets += 1;
             p.consecutive_probe_losses = 0;
         }
@@ -797,19 +1161,25 @@ impl MultipathScheduler {
         let mut rotated_sni = false;
         if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == path_id) {
             p.lost_probes += 1;
-            p.consecutive_probe_losses += 1;
-            // Fast SNI + Port failover: if a fresh/blocked SNI or frozen 5-tuple drops 2 probes early (or 4 steady), rotate immediately!
+            p.consecutive_probe_losses = p.consecutive_probe_losses.saturating_add(1);
+            // Rotate port/SNI every `threshold` lost probes WITHOUT zeroing `consecutive_probe_losses`
+            // (only an actual received ACK may clear `consecutive_probe_losses`, preventing 100%-dead
+            // fast relays from ever masquerading as probe-healthy after 4 timeouts!).
             let threshold = if p.acked_packets < 4 { 2 } else { 4 };
-            if p.consecutive_probe_losses >= threshold {
+            if p.consecutive_probe_losses >= threshold
+                && (p.consecutive_probe_losses - threshold).is_multiple_of(4)
+            {
                 p.local_port_generation = p.local_port_generation.wrapping_add(1);
                 p.remote_port_offset = (p.remote_port_offset.wrapping_add(1)) % span;
                 p.sni_generation = p.sni_generation.wrapping_add(1);
                 p.tx_bytes_on_port = 0;
                 p.tx_packets_on_port = 0;
-                p.consecutive_probe_losses = 0;
                 rotated_sni = true;
             }
             p.loss_ewma = (p.loss_ewma * 0.78 + 0.22).clamp(0.0, 0.99);
+            if p.est_bw_bps > 0 {
+                p.est_bw_bps = (p.est_bw_bps * 3 / 4).max(250_000);
+            }
         }
         if rotated_sni {
             self.sni_rotations += 1;
@@ -853,8 +1223,16 @@ impl MultipathScheduler {
             return;
         };
         let scout_score = self.paths[scout_idx].health_weight();
-        let scout_ready =
-            self.paths[scout_idx].acked_packets >= 2 && self.paths[scout_idx].loss_ewma < 0.15;
+        let any_active_dead = self
+            .paths
+            .iter()
+            .any(|p| p.role == PathRole::Active && p.consecutive_probe_losses >= 3);
+        let scout_ready = self.paths[scout_idx].consecutive_probe_losses == 0
+            && ((self.paths[scout_idx].acked_packets >= 2
+                && self.paths[scout_idx].loss_ewma < 0.15)
+                || (any_active_dead
+                    && self.paths[scout_idx].acked_packets >= 1
+                    && self.paths[scout_idx].loss_ewma < 0.35));
         if !scout_ready {
             return;
         }
@@ -872,7 +1250,24 @@ impl MultipathScheduler {
         }
 
         if let Some(w_idx) = worst_active_idx {
-            if scout_score > worst_score * 1.45 && self.paths[w_idx].loss_ewma > 0.12 {
+            let scout_prop_rtt = if self.paths[scout_idx].has_rtt_sample {
+                self.paths[scout_idx].min_rtt_us
+            } else {
+                self.paths[scout_idx].srtt_us
+            };
+            let active_prop_rtt = if self.paths[w_idx].has_rtt_sample {
+                self.paths[w_idx].min_rtt_us
+            } else {
+                self.paths[w_idx].srtt_us
+            };
+            let recovered_faster_tier = self.paths[scout_idx].acked_packets >= 4
+                && self.paths[scout_idx].loss_ewma < 0.04
+                && scout_prop_rtt.saturating_add(10_000) < active_prop_rtt;
+            if scout_score > worst_score * 1.45
+                && (self.paths[w_idx].loss_ewma > 0.12
+                    || self.paths[w_idx].consecutive_probe_losses >= 3
+                    || recovered_faster_tier)
+            {
                 self.paths[w_idx].role = PathRole::Scout;
                 self.paths[w_idx].is_scout = true;
                 self.paths[w_idx].wrr_credit = 0.0;
@@ -1544,6 +1939,78 @@ mod tests {
         sched.on_path_probe_timeout(0);
         sched.on_path_probe_timeout(0);
         assert!(sched.sni_rotations >= 1);
+    }
+
+    #[test]
+    fn probe_timeout_preserves_consecutive_losses_and_never_selects_blackholed_fast_relay() {
+        let mut m = MultipathScheduler::new(3);
+        m.record_rtt_and_ack(0, 30_000, 0.0);
+        m.record_rtt_and_ack(1, 30_000, 0.0);
+        m.record_rtt_and_ack(2, 90_000, 0.0);
+        m.record_rtt_and_ack(3, 90_000, 0.0);
+
+        // Simulate 12 consecutive probe timeouts on BOTH fast relays (Paths 0 & 1)
+        for _ in 0..12 {
+            m.on_path_probe_timeout(0);
+            m.on_path_probe_timeout(1);
+        }
+        assert!(m.is_path_unreachable(0));
+        assert!(m.is_path_unreachable(1));
+
+        // Even if surviving slow Path 2 suffers a heavy TBF tail-drop burst (`loss_ewma -> 0.96`),
+        // `select_tx_path()` and `AdaptiveStriping` MUST stay on probe-alive Paths 2/3, NEVER dead Paths 0/1!
+        for _ in 0..160 {
+            m.record_data_packet_outcome(2, false);
+        }
+        for step in 0..32u64 {
+            let p_ctrl = m.select_tx_path();
+            let p_data =
+                m.select_tx_path_for_stream(100_000 + step * 1_000, Some(1), 1200, 12_500_000);
+            assert!(
+                p_ctrl == 2 || p_ctrl == 3,
+                "Control/PTO selected blackholed fast relay {p_ctrl}"
+            );
+            assert!(
+                p_data == 2 || p_data == 3,
+                "Data selected blackholed fast relay {p_data}"
+            );
+        }
+
+        // Once Path 0 recovers and answers health probes, it becomes reachable again
+        for _ in 0..12 {
+            m.on_path_probe_ack(0, 30_000);
+        }
+        assert!(!m.is_path_unreachable(0));
+    }
+
+    #[test]
+    fn equal_rtt_heterogeneous_bandwidth_ett_proportions_traffic_by_per_path_rate() {
+        let mut m = MultipathScheduler::new(2);
+        m.record_rtt_and_ack(0, 30_000, 0.0);
+        m.record_rtt_and_ack(1, 30_000, 0.0);
+
+        // Calibrate Path 0 at ~10 MB/s (80 Mbps) and Path 1 at ~1.875 MB/s (15 Mbps)
+        m.record_data_acked_bytes(10_000, 0, 1_400);
+        m.record_data_acked_bytes(110_000, 0, 1_000_000);
+        m.record_data_acked_bytes(10_000, 1, 1_400);
+        m.record_data_acked_bytes(110_000, 1, 187_500);
+
+        let mut c0 = 0usize;
+        let mut c1 = 0usize;
+        let mut now_us = 200_000u64;
+        for _ in 0..400 {
+            now_us += 100; // ~96 Mbps aggregate demand saturating 80 Mbps Path 0 and spilling onto 15 Mbps Path 1
+            let pid = m.select_tx_path_for_stream(now_us, Some(1), 1200, 11_875_000);
+            if pid == 0 {
+                c0 += 1;
+            } else if pid == 1 {
+                c1 += 1;
+            }
+        }
+        assert!(
+            c0 > c1 * 3 && c1 > 15,
+            "Expected ~5:1 split across 80M/15M equal-RTT paths, got c0={c0}, c1={c1}"
+        );
     }
 
     #[test]

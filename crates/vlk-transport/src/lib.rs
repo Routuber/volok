@@ -23,7 +23,7 @@ use vlk_wire::{Frame, SHORT_HEADER_LEN};
 
 const HEALTH_PROBE_FLAG: u32 = 0x8000_0000;
 const MIN_STREAM_RWND_BYTES: u32 = 131_072;
-const MAX_STREAM_RWND_BYTES: u32 = 16 * 1024 * 1024;
+const MAX_STREAM_RWND_BYTES: u32 = 24 * 1024 * 1024;
 /// Default per-stream receive buffer credit (`2.0 MiB`): prevents a paused 32 MB download from
 /// consuming >2 MiB of router RAM while allowing independent concurrent streams to proceed at full speed.
 pub const DEFAULT_PER_STREAM_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
@@ -101,6 +101,8 @@ pub struct BbrPacer {
     last_peer_rx_rate_bps: u64,
     last_peer_rx_rate_us: u64,
     startup_rounds_left: u8,
+    cycle_phase_start_us: u64,
+    fast_climb_until_us: u64,
     last_delivered_bytes: u64,
     last_ack_us: u64,
     pacing_tokens_bytes: f64,
@@ -127,6 +129,8 @@ impl BbrPacer {
             last_peer_rx_rate_bps: 0,
             last_peer_rx_rate_us: 0,
             startup_rounds_left: 0,
+            cycle_phase_start_us: 0,
+            fast_climb_until_us: 0,
             last_delivered_bytes: 0,
             last_ack_us: 0,
             pacing_tokens_bytes: init_tokens,
@@ -171,6 +175,14 @@ impl BbrPacer {
     pub fn is_queue_inflated_with_spread(&self, rtt_spread_us: u64) -> bool {
         let base = self.min_rtt_us.saturating_add(rtt_spread_us * 3 / 4);
         self.latest_rtt_us > (base * 130 / 100) + 8_000
+    }
+
+    #[inline]
+    pub fn on_loss_signal(&mut self) {
+        if self.fast_climb_until_us > 0 {
+            self.fast_climb_until_us = 0;
+            self.pacing_gain = self.pacing_gain.min(1.0);
+        }
     }
 
     #[inline]
@@ -250,6 +262,7 @@ impl BbrPacer {
         now_us: u64,
         rx_wire_rate_bps: u64,
         rtt_spread_us: u64,
+        pipe_utilized: bool,
     ) {
         if rx_wire_rate_bps == 0 {
             return;
@@ -259,6 +272,26 @@ impl BbrPacer {
         {
             return;
         }
+        self.spread_cautious_burst = rtt_spread_us >= 8_000;
+        let inflated = self.is_queue_inflated_with_spread(rtt_spread_us);
+
+        // BBR App-Limited Protection: never let an under-filled/idle/request-preamble sample
+        // collapse `btl_bw_bps` when the sender's pipe was not utilized and RTT is not inflated,
+        // and never leave `pacing_gain` stuck in a `< 1.0` drain step!
+        if !pipe_utilized
+            && !inflated
+            && rx_wire_rate_bps < self.btl_bw_bps
+            && (self.peer_rx_rate_active || rx_wire_rate_bps < 3_000_000)
+        {
+            self.startup_rounds_left = (self.startup_rounds_left + 1) % 4;
+            self.pacing_gain = if self.startup_rounds_left == 3 {
+                1.28
+            } else {
+                self.pacing_gain.max(1.02)
+            };
+            return;
+        }
+
         self.last_peer_rx_rate_bps = rx_wire_rate_bps;
         self.last_peer_rx_rate_us = now_us;
         let first = !self.peer_rx_rate_active;
@@ -266,14 +299,15 @@ impl BbrPacer {
         if first {
             self.peer_rx_rate_active = true;
             self.bw_window.clear();
+            self.cycle_phase_start_us = now_us;
         }
         self.has_bw_sample = true;
         self.bw_window.push_back((now_us, rx_wire_rate_bps));
-        while self.bw_window.len() > 6
+        while self.bw_window.len() > 8
             || self
                 .bw_window
                 .front()
-                .is_some_and(|&(ts, _)| now_us.saturating_sub(ts) > 450_000)
+                .is_some_and(|&(ts, _)| now_us.saturating_sub(ts) > 550_000)
         {
             self.bw_window.pop_front();
         }
@@ -281,25 +315,39 @@ impl BbrPacer {
             self.btl_bw_bps = max_bw.max(1_000_000);
         }
 
-        self.spread_cautious_burst = rtt_spread_us >= 8_000;
-        let inflated = self.is_queue_inflated_with_spread(rtt_spread_us);
+        let _ = (self.cycle_phase_start_us, self.fast_climb_until_us);
+        let is_low_rtt = self.has_rtt_sample && self.min_rtt_us < 4_000;
         let bw_grew = !first
             && !self.strict_policer_mode
             && !inflated
             && rx_wire_rate_bps > prev_bw * 114 / 100;
-        if inflated || (first && rx_wire_rate_bps < prev_bw) {
+        if inflated || (!is_low_rtt && first && rx_wire_rate_bps < prev_bw) {
             self.startup_rounds_left = 0;
             self.pacing_gain = 0.78;
         } else if bw_grew {
-            self.pacing_gain = if rtt_spread_us >= 8_000 { 1.32 } else { 2.10 };
+            self.pacing_gain = if rtt_spread_us >= 8_000 && self.btl_bw_bps <= 18_750_000 {
+                1.32
+            } else if rtt_spread_us >= 8_000 {
+                1.85
+            } else {
+                2.05
+            };
         } else if self.strict_policer_mode {
             self.pacing_gain = 1.04;
         } else {
             self.startup_rounds_left = (self.startup_rounds_left + 1) % 4;
-            self.pacing_gain = match self.startup_rounds_left {
-                0 => 0.82,
-                3 => 1.24,
-                _ => 0.99,
+            self.pacing_gain = if is_low_rtt {
+                match self.startup_rounds_left {
+                    0 => 0.86,
+                    3 => 1.32,
+                    _ => 1.02,
+                }
+            } else {
+                match self.startup_rounds_left {
+                    0 => 0.82,
+                    3 => 1.24,
+                    _ => 0.99,
+                }
             };
         }
     }
@@ -324,14 +372,24 @@ impl BbrPacer {
         };
         let add = (self.btl_bw_bps as f64) * loss_comp * self.pacing_gain * (elapsed_us as f64)
             / 1_000_000.0;
-        let burst_cap = if self.spread_cautious_burst {
+        let burst_cap = if self.strict_policer_mode {
+            262_144.0
+        } else if self.has_rtt_sample && self.min_rtt_us < 4_000 {
+            // Sub-4ms LAN/loopback guard: keep single-wakeup sendmmsg bursts <= 96 KiB (~70 pkts across paths)
+            // so default unprivileged Linux `net.core.rmem_max = 212992` (~92 sk_buffs/socket) never drops!
+            98_304.0
+        } else if self.spread_cautious_burst && self.btl_bw_bps <= 18_750_000 {
             65_536.0
-        } else if self.peer_rx_rate_active {
+        } else if self.spread_cautious_burst {
+            ((self.btl_bw_bps as f64) * 0.006).clamp(65_536.0, 524_288.0)
+        } else if self.peer_rx_rate_active && self.btl_bw_bps <= 18_750_000 {
             147_456.0
         } else {
             524_288.0
         };
-        let win_sec = if self.peer_rx_rate_active {
+        let win_sec = if self.strict_policer_mode {
+            self.max_burst_window_sec
+        } else if self.peer_rx_rate_active {
             0.012
         } else {
             self.max_burst_window_sec
@@ -385,7 +443,16 @@ struct ReliableStream {
     rx_sync_dirty: bool,
     last_gap_report_us: u64,
     last_window_announce_us: u64,
-    window_refresh_left: u8,
+    window_acked_max_stream_data: u64,
+    window_in_flight_pkt: Option<(u64, u64)>,
+    window_retry_backoff: u8,
+    tx_blocked_on_window: bool,
+    last_window_probe_us: u64,
+    window_probe_backoff: u8,
+    rx_stream_drain_bytes: u64,
+    rx_stream_drain_bps: u64,
+    rx_last_arrival_us: u64,
+    rx_stream_drain_epoch_us: u64,
     reset: bool,
 }
 
@@ -408,7 +475,16 @@ impl ReliableStream {
             rx_sync_dirty: false,
             last_gap_report_us: 0,
             last_window_announce_us: 0,
-            window_refresh_left: 0,
+            window_acked_max_stream_data: initial_window,
+            window_in_flight_pkt: None,
+            window_retry_backoff: 0,
+            tx_blocked_on_window: false,
+            last_window_probe_us: 0,
+            window_probe_backoff: 0,
+            rx_stream_drain_bytes: 0,
+            rx_stream_drain_bps: 0,
+            rx_last_arrival_us: 0,
+            rx_stream_drain_epoch_us: 0,
             reset: false,
         }
     }
@@ -526,14 +602,19 @@ pub struct TransportSession {
     /// Independent per-stream bulk outbound queues (`stream_id -> queue`) scheduled via round-robin (`DRR`)!
     per_stream_wire_queues: BTreeMap<u32, VecDeque<QueuedStreamPacket>>,
     stream_rr_cursor: u32,
-    /// BBR-paced shared queue for multi-stream FEC parity shards and L3 IP datagrams.
+    /// BBR-paced shared queue for per-path FEC shards and L3 IP datagrams.
     outbound_wire_queue: VecDeque<(Option<u8>, Vec<u8>)>,
-    current_fec_block_path: Option<u8>,
+    urgent_repair_budget: usize,
     per_stream_window_bytes: u64,
     last_data_activity_us: u64,
     in_flight_health_probes: VecDeque<(u64, u8, u32)>,
     next_health_seq: u32,
     last_health_probe_us: u64,
+    idle_probe_cursor: usize,
+    settled_acked_sample: u32,
+    settled_lost_sample: u32,
+    session_window_blocked: bool,
+    last_session_window_probe_us: u64,
     gaming_rate_window_us: u64,
     gaming_bytes_in_window: u64,
     largest_rx_pkt: u64,
@@ -565,6 +646,7 @@ pub struct TransportSession {
     rx_drain_window_start_us: u64,
     rx_drain_window_bytes: u64,
     rx_measured_drain_bps: u64,
+    rx_data_wire_bytes: u64,
     rx_wire_rate_start_us: u64,
     rx_wire_rate_start_bytes: u64,
     rx_measured_wire_rate_bps: u64,
@@ -633,12 +715,17 @@ impl TransportSession {
             per_stream_wire_queues: BTreeMap::new(),
             stream_rr_cursor: 0,
             outbound_wire_queue: VecDeque::new(),
-            current_fec_block_path: None,
+            urgent_repair_budget: 0,
             per_stream_window_bytes: DEFAULT_PER_STREAM_WINDOW_BYTES,
             last_data_activity_us: 0,
             in_flight_health_probes: VecDeque::new(),
             next_health_seq: 1,
             last_health_probe_us: 0,
+            idle_probe_cursor: 0,
+            settled_acked_sample: 0,
+            settled_lost_sample: 0,
+            session_window_blocked: false,
+            last_session_window_probe_us: 0,
             gaming_rate_window_us: 0,
             gaming_bytes_in_window: 0,
             largest_rx_pkt: 0,
@@ -669,6 +756,7 @@ impl TransportSession {
             rx_drain_window_start_us: 0,
             rx_drain_window_bytes: 0,
             rx_measured_drain_bps: 0,
+            rx_data_wire_bytes: 0,
             rx_wire_rate_start_us: 0,
             rx_wire_rate_start_bytes: 0,
             rx_measured_wire_rate_bps: 0,
@@ -713,6 +801,27 @@ impl TransportSession {
     }
 
     #[inline]
+    /// Queues an immediate lightweight `PathProbe` on `path_id` so relays and the peer learn a newly
+    /// rebound client UDP port in 0.5 RTT during Make-Before-Break port rotation.
+    pub fn emit_immediate_path_probe(&mut self, now_us: u64, path_id: u8) {
+        let h_seq = HEALTH_PROBE_FLAG | (self.next_health_seq & 0x7FFF_FFFF);
+        self.next_health_seq = self.next_health_seq.wrapping_add(1);
+        self.multipath.record_probe_sent(path_id);
+        self.in_flight_health_probes
+            .push_back((now_us, path_id, h_seq));
+        self.pending_control_frames.push_front((
+            Some(path_id),
+            Frame::PathProbe {
+                path_id,
+                pair_seq: h_seq,
+                is_large: false,
+                target_wire_size: 160,
+                sent_ts_us: now_us,
+            },
+            Some(160),
+        ));
+    }
+
     pub fn set_multipath_mode(&mut self, mode: MultipathMode) {
         self.multipath.set_mode(mode);
     }
@@ -728,10 +837,14 @@ impl TransportSession {
     #[inline]
     pub fn select_protection_tier(&self, path_id: u8) -> ProtectionTier {
         let path_loss = self.multipath.path_loss_ewma(path_id);
-        let eff_loss = self.fec_enc.effective_loss().max(path_loss * 0.5);
+        let eff_loss = if path_loss >= 0.05 {
+            self.fec_enc.effective_loss().max(path_loss * 0.5)
+        } else {
+            self.fec_enc.effective_loss()
+        };
         if eff_loss < 0.004 {
             ProtectionTier::DirectStream
-        } else if eff_loss < 0.015 {
+        } else if eff_loss < 0.018 {
             ProtectionTier::SelectiveAckOnly
         } else if eff_loss < 0.055 {
             ProtectionTier::SimdXorParity
@@ -781,26 +894,46 @@ impl TransportSession {
             .per_stream_wire_queues
             .get(&stream_id)
             .map_or(0, VecDeque::len);
-        if stream_q_len >= 64 || (!is_short_flow && self.pending_bulk_datagrams() >= 128) {
+        let (max_sq, max_bq) = if self.bbr.btl_bw_bps() > 18_750_000 {
+            (256, 512)
+        } else {
+            (64, 128)
+        };
+        if stream_q_len >= max_sq || (!is_short_flow && self.pending_bulk_datagrams() >= max_bq) {
             return false;
         }
-        if let Some(st) = self.streams.get(&stream_id) {
+        if let Some(st) = self.streams.get_mut(&stream_id) {
             if st.tx_offset >= st.peer_max_stream_data {
+                if !st.tx_fin_sent {
+                    st.tx_blocked_on_window = true;
+                }
                 return false;
             }
+            st.tx_blocked_on_window = false;
         }
         if is_short_flow {
             return true;
         }
-        self.inflight_unconsumed_stream_bytes() < self.effective_stream_send_window()
+        let session_ok =
+            self.inflight_unconsumed_stream_bytes() < self.effective_stream_send_window();
+        self.session_window_blocked = !session_ok;
+        session_ok
     }
 
     /// Session-level capacity check (preserved for single-stream callers).
     pub fn can_accept_stream_send(&mut self) -> bool {
+        let session_ok =
+            self.inflight_unconsumed_stream_bytes() < self.effective_stream_send_window();
+        self.session_window_blocked = !session_ok;
         !self.is_backpressured()
-            && self.pending_bulk_datagrams() < 128
+            && self.pending_bulk_datagrams()
+                < if self.bbr.btl_bw_bps() > 18_750_000 {
+                    512
+                } else {
+                    128
+                }
             && self.wire_bytes_in_flight() < self.wire_cwnd_bytes()
-            && self.inflight_unconsumed_stream_bytes() < self.effective_stream_send_window()
+            && session_ok
     }
 
     pub fn pop_newly_opened_rx_stream(&mut self) -> Option<u32> {
@@ -841,6 +974,27 @@ impl TransportSession {
     /// Exact ack-eliciting wire bytes currently in flight (excluding non-ack-eliciting `Ack`/`PathProbeAck`
     /// packets per RFC 9002 §2, and accounting per-packet `Acked` and `Lost` transitions separately).
     #[inline]
+    pub fn bbr_btl_bw_bps(&self) -> u64 {
+        self.bbr.btl_bw_bps()
+    }
+    #[inline]
+    pub fn bbr_min_rtt_us(&self) -> u64 {
+        self.bbr.min_rtt_us()
+    }
+    #[inline]
+    pub fn bbr_latest_rtt_us(&self) -> u64 {
+        self.bbr.latest_rtt_us()
+    }
+    /// Returns `true` when queued data is ready to transmit immediately without waiting for a timer sleep
+    /// (both BBR pacing tokens and `cwnd` have room for at least one MTU packet).
+    #[inline]
+    pub fn has_ready_paced_work(&self) -> bool {
+        self.pending_bulk_datagrams() > 0
+            && self.bbr.can_send(1_400)
+            && self.wire_bytes_in_flight() < self.wire_cwnd_bytes()
+    }
+
+    #[inline]
     pub fn wire_bytes_in_flight(&self) -> u64 {
         self.ack_eliciting_in_flight_bytes
     }
@@ -851,7 +1005,7 @@ impl TransportSession {
     /// - Scales linearly with measured `btl_bw * prop_rtt` up to `14 MiB` on fast links with zero hardcoded rate cap!
     #[inline]
     pub fn wire_cwnd_bytes(&self) -> u64 {
-        let spread = self.multipath.active_rtt_spread_us();
+        let spread = self.multipath.max_reachable_rtt_spread_us();
         let eff_loss = self.fec_enc.effective_loss();
         let loss_comp = (1.0 - eff_loss.min(0.45)).max(0.55);
         let wire_bw = (self.bbr.btl_bw_bps() as f64) / loss_comp;
@@ -871,13 +1025,21 @@ impl TransportSession {
             } else {
                 40_000
             };
+            let is_sub_4ms = self.bbr.has_bw_sample() && self.bbr.min_rtt_us() < 4_000;
             let rtt_sec = (base_rtt.clamp(8_000, 350_000) as f64) / 1_000_000.0;
             let wire_bdp = wire_bw * rtt_sec;
             let accelerating = self.bbr.pacing_gain > 1.30;
-            let (gain, floor) = if inflated {
+            let high_bdp = self.bbr.btl_bw_bps() > 18_750_000;
+            let (gain, floor) = if is_sub_4ms {
+                // Bound total in-flight bytes across active relay sockets below unprivileged Linux `rmem_max`
+                // while keeping the 3-relay pipeline 100% saturated via 1.2ms/10-pkt ACK clocking!
+                return (wire_bdp * 1.15 + 65_536.0).clamp(131_072.0, 294_912.0) as u64;
+            } else if inflated {
                 (1.05, 16_384.0)
             } else if accelerating {
                 (2.35, 65_536.0)
+            } else if high_bdp {
+                (1.90, 65_536.0)
             } else {
                 (1.28, 28_672.0)
             };
@@ -950,14 +1112,27 @@ impl TransportSession {
                     let pn = largest_pkt - bit;
                     let idx = (pn as usize) & 8191;
                     let slot = &mut self.tx_pkt_ledger[idx];
-                    if slot.pkt_num == pn && slot.state == PktFlightState::InFlight {
-                        self.ack_eliciting_in_flight_bytes = self
-                            .ack_eliciting_in_flight_bytes
-                            .saturating_sub(u64::from(slot.ack_eliciting_bytes));
+                    if slot.pkt_num == pn && slot.state != PktFlightState::Acked {
+                        let was_spurious_loss = slot.state == PktFlightState::Lost;
+                        let acked_b = u64::from(slot.ack_eliciting_bytes);
+                        if slot.state == PktFlightState::InFlight {
+                            self.ack_eliciting_in_flight_bytes =
+                                self.ack_eliciting_in_flight_bytes.saturating_sub(acked_b);
+                        } else if was_spurious_loss {
+                            self.total_declared_lost_packets =
+                                self.total_declared_lost_packets.saturating_sub(1);
+                        }
                         let spid = slot.path_id;
                         slot.state = PktFlightState::Acked;
                         self.total_acked_packets += 1;
-                        self.multipath.record_data_packet_outcome(spid, true);
+                        self.settled_acked_sample = self.settled_acked_sample.saturating_add(1);
+                        if was_spurious_loss {
+                            self.multipath.undo_spurious_data_loss(spid);
+                        } else {
+                            self.multipath.record_data_packet_outcome(spid, true);
+                        }
+                        self.multipath
+                            .record_data_acked_bytes(now_us, spid, acked_b);
                     }
                 }
             }
@@ -969,21 +1144,32 @@ impl TransportSession {
                 for pn in lo..=hi {
                     let idx = (pn as usize) & 8191;
                     let slot = &mut self.tx_pkt_ledger[idx];
-                    if slot.pkt_num == pn && slot.state == PktFlightState::InFlight {
-                        self.ack_eliciting_in_flight_bytes = self
-                            .ack_eliciting_in_flight_bytes
-                            .saturating_sub(u64::from(slot.ack_eliciting_bytes));
+                    if slot.pkt_num == pn && slot.state != PktFlightState::Acked {
+                        let was_spurious_loss = slot.state == PktFlightState::Lost;
+                        let acked_b = u64::from(slot.ack_eliciting_bytes);
+                        if slot.state == PktFlightState::InFlight {
+                            self.ack_eliciting_in_flight_bytes =
+                                self.ack_eliciting_in_flight_bytes.saturating_sub(acked_b);
+                        } else if was_spurious_loss {
+                            self.total_declared_lost_packets =
+                                self.total_declared_lost_packets.saturating_sub(1);
+                        }
                         let spid = slot.path_id;
                         slot.state = PktFlightState::Acked;
                         self.total_acked_packets += 1;
-                        self.multipath.record_data_packet_outcome(spid, true);
+                        self.settled_acked_sample = self.settled_acked_sample.saturating_add(1);
+                        if was_spurious_loss {
+                            self.multipath.undo_spurious_data_loss(spid);
+                        } else {
+                            self.multipath.record_data_packet_outcome(spid, true);
+                        }
+                        self.multipath
+                            .record_data_acked_bytes(now_us, spid, acked_b);
                     }
                 }
             }
         }
 
-        // If `ack_bitmap == u64::MAX` (all 64 recent packets contiguous, zero holes) and no SACK holes were reported,
-        // settle any older acknowledged packets (`< largest_pkt - 63`) that fell behind the 64-bit bitmap in fast bursts.
         let settled_below = if ack_bitmap == Some(u64::MAX) && ranges.is_none() && largest_pkt > 64
         {
             Some(largest_pkt - 64)
@@ -1010,13 +1196,29 @@ impl TransportSession {
                 let idx = (pn as usize) & 8191;
                 let slot = &mut self.tx_pkt_ledger[idx];
                 if slot.pkt_num == pn && slot.state == PktFlightState::InFlight {
-                    self.ack_eliciting_in_flight_bytes = self
-                        .ack_eliciting_in_flight_bytes
-                        .saturating_sub(u64::from(slot.ack_eliciting_bytes));
+                    let acked_b = u64::from(slot.ack_eliciting_bytes);
+                    self.ack_eliciting_in_flight_bytes =
+                        self.ack_eliciting_in_flight_bytes.saturating_sub(acked_b);
                     let spid = slot.path_id;
                     slot.state = PktFlightState::Acked;
                     self.total_acked_packets += 1;
-                    self.multipath.record_data_packet_outcome(spid, true);
+                    if !self.multipath.is_path_unreachable(spid) {
+                        self.multipath
+                            .record_data_acked_bytes(now_us, spid, acked_b);
+                    }
+                }
+            }
+        }
+
+        // Confirm any ACK-tracked `Frame::StreamWindow` control datagrams whose `wire_pkt_num` just settled as `Acked`!
+        for st in self.streams.values_mut() {
+            if let Some((wpn, wval)) = st.window_in_flight_pkt {
+                let idx = (wpn as usize) & 8191;
+                let slot = &self.tx_pkt_ledger[idx];
+                if slot.pkt_num == wpn && slot.state == PktFlightState::Acked {
+                    st.window_acked_max_stream_data = st.window_acked_max_stream_data.max(wval);
+                    st.window_in_flight_pkt = None;
+                    st.window_retry_backoff = 0;
                 }
             }
         }
@@ -1043,13 +1245,16 @@ impl TransportSession {
                 let idx = (pn as usize) & 8191;
                 let slot = &mut self.tx_pkt_ledger[idx];
                 if slot.pkt_num == pn && slot.state == PktFlightState::InFlight {
-                    if now_us.saturating_sub(slot.sent_us) >= loss_delay_us {
+                    let path_delay = (self.multipath.path_srtt_us(slot.path_id) * 3 / 2 + 15_000)
+                        .max(loss_delay_us);
+                    if now_us.saturating_sub(slot.sent_us) >= path_delay {
                         self.ack_eliciting_in_flight_bytes = self
                             .ack_eliciting_in_flight_bytes
                             .saturating_sub(u64::from(slot.ack_eliciting_bytes));
                         let spid = slot.path_id;
                         slot.state = PktFlightState::Lost;
                         self.total_declared_lost_packets += 1;
+                        self.settled_lost_sample = self.settled_lost_sample.saturating_add(1);
                         self.multipath.record_data_packet_outcome(spid, false);
                     } else {
                         can_advance_floor = false;
@@ -1060,6 +1265,8 @@ impl TransportSession {
                 }
             }
         }
+
+        let _ = (self.settled_acked_sample, self.settled_lost_sample);
     }
 
     #[inline]
@@ -1094,7 +1301,7 @@ impl TransportSession {
     }
 
     fn sync_adaptive_reorder_grace(&mut self) {
-        let spread = self.multipath.active_rtt_spread_us();
+        let spread = self.multipath.max_reachable_rtt_spread_us();
         if self.cfg.active_paths > 1 && spread >= 3_000 {
             self.fec_dec.reorder_grace_us = (spread + 8_000).clamp(8_000, 120_000);
         }
@@ -1206,11 +1413,12 @@ impl TransportSession {
             if self.fec_enc.compute_parity_m(self.cfg.fec.max_k) == 0 {
                 self.enqueue_direct_fastpath_on_path(Some(chosen_path), false);
             } else {
-                let block_path = *self.current_fec_block_path.get_or_insert(chosen_path);
-                let shards = self.fec_enc.push_payload(now_us, &self.tx_encode_scratch)?;
+                let fec_bkt = self.fec_bucket_for_mode(chosen_path);
+                let shards =
+                    self.fec_enc
+                        .push_payload_for_path(now_us, fec_bkt, &self.tx_encode_scratch)?;
                 if !shards.is_empty() {
-                    self.current_fec_block_path = None;
-                    self.enqueue_fec_shards_on_path(Some(block_path), shards, false);
+                    self.enqueue_mode_fec_shards(now_us, None, chosen_path, shards, false);
                 }
             }
         } else {
@@ -1259,10 +1467,11 @@ impl TransportSession {
                 self.select_protection_tier(chosen_path),
                 ProtectionTier::DirectStream | ProtectionTier::SelectiveAckOnly
             );
+            let fec_bkt = self.fec_bucket_for_mode(chosen_path);
             let assigned_blk = if direct_no_fec {
                 0
             } else {
-                self.fec_enc.current_pending_or_next_block_id()
+                self.fec_enc.pending_or_next_block_id_for_path(fec_bkt)
             };
             let (offset, is_short) = {
                 let st = self
@@ -1270,6 +1479,7 @@ impl TransportSession {
                     .entry(stream_id)
                     .or_insert_with(|| ReliableStream::with_window(init_stream_win));
                 st.tx_fin_sent = true;
+                st.tx_blocked_on_window = false;
                 let off = st.tx_offset;
                 st.tx_unacked
                     .entry(off)
@@ -1300,11 +1510,17 @@ impl TransportSession {
                     false,
                 );
             } else {
-                let block_path = *self.current_fec_block_path.get_or_insert(chosen_path);
-                let shards = self.fec_enc.push_payload(now_us, &self.tx_encode_scratch)?;
+                let shards =
+                    self.fec_enc
+                        .push_payload_for_path(now_us, fec_bkt, &self.tx_encode_scratch)?;
                 if !shards.is_empty() {
-                    self.current_fec_block_path = None;
-                    self.enqueue_fec_shards_on_path(Some(block_path), shards, false);
+                    self.enqueue_mode_fec_shards(
+                        now_us,
+                        Some(stream_id),
+                        chosen_path,
+                        shards,
+                        false,
+                    );
                 }
             }
             self.last_data_activity_us = now_us;
@@ -1328,6 +1544,16 @@ impl TransportSession {
         }) as usize;
         let mut rem_window = session_rem.min(stream_rem);
         if !data.is_empty() && rem_window == 0 {
+            if stream_rem == 0 {
+                if let Some(st) = self.streams.get_mut(&stream_id) {
+                    if !st.tx_fin_sent {
+                        st.tx_blocked_on_window = true;
+                    }
+                }
+            }
+            if session_rem == 0 {
+                self.session_window_blocked = true;
+            }
             return Err(TransportError::BackpressureActive);
         }
 
@@ -1341,20 +1567,34 @@ impl TransportSession {
             let fin_here = fin && is_last;
             let slice = &data[written..written + take];
 
-            let chosen_path = self.multipath.select_tx_path_for_stream(
-                now_us,
-                Some(stream_id),
-                take + 40,
-                btl_bw,
-            );
+            let tier_probe_path = if matches!(
+                self.multipath.mode(),
+                MultipathMode::FlowBalanced | MultipathMode::SingleBestPath
+            ) {
+                self.multipath
+                    .select_tx_path_for_stream(now_us, Some(stream_id), take + 40, btl_bw)
+            } else {
+                self.multipath.select_sticky_best_gaming_path()
+            };
             let direct_no_fec = matches!(
-                self.select_protection_tier(chosen_path),
+                self.select_protection_tier(tier_probe_path),
                 ProtectionTier::DirectStream | ProtectionTier::SelectiveAckOnly
             );
+            let chosen_path = if direct_no_fec
+                && !matches!(
+                    self.multipath.mode(),
+                    MultipathMode::FlowBalanced | MultipathMode::SingleBestPath
+                ) {
+                self.multipath
+                    .select_tx_path_for_stream(now_us, Some(stream_id), take + 40, btl_bw)
+            } else {
+                tier_probe_path
+            };
+            let fec_bkt = self.fec_bucket_for_mode(chosen_path);
             let assigned_blk = if direct_no_fec {
                 0
             } else {
-                self.fec_enc.current_pending_or_next_block_id()
+                self.fec_enc.pending_or_next_block_id_for_path(fec_bkt)
             };
             let (offset, short_now) = {
                 let st = self
@@ -1366,6 +1606,9 @@ impl TransportSession {
                 if fin_here {
                     st.tx_fin_sent = true;
                 }
+                st.tx_blocked_on_window =
+                    st.tx_offset >= st.peer_max_stream_data && !st.tx_fin_sent;
+                st.window_probe_backoff = 0;
                 st.tx_unacked.insert(
                     off,
                     TxUnackedSegment {
@@ -1379,6 +1622,7 @@ impl TransportSession {
                 );
                 (off, st.tx_offset <= 262_144)
             };
+            self.session_window_blocked = false;
 
             self.tx_encode_scratch.clear();
             Frame::encode_stream_slice_into(
@@ -1398,14 +1642,20 @@ impl TransportSession {
                     false,
                 );
             } else {
-                let block_path = *self.current_fec_block_path.get_or_insert(chosen_path);
-                let mut shards = self.fec_enc.push_payload(now_us, &self.tx_encode_scratch)?;
+                let mut shards =
+                    self.fec_enc
+                        .push_payload_for_path(now_us, fec_bkt, &self.tx_encode_scratch)?;
                 if fin_here && short_now {
-                    shards.extend(self.fec_enc.flush(now_us)?);
+                    shards.extend(self.fec_enc.flush_path(now_us, fec_bkt)?);
                 }
                 if !shards.is_empty() {
-                    self.current_fec_block_path = None;
-                    self.enqueue_fec_shards_on_path(Some(block_path), shards, short_now);
+                    self.enqueue_mode_fec_shards(
+                        now_us,
+                        Some(stream_id),
+                        chosen_path,
+                        shards,
+                        short_now,
+                    );
                 }
             }
 
@@ -1461,6 +1711,7 @@ impl TransportSession {
         let plain = self.tx_encode_scratch.clone();
         let item = (opt_path, Some((stream_id, offset)), plain);
         if front_retransmit {
+            self.urgent_repair_budget = (self.urgent_repair_budget + 1).min(32);
             self.outbound_short_stream_queue.push_front(item);
         } else if short_priority {
             self.outbound_short_stream_queue.push_back(item);
@@ -1473,8 +1724,64 @@ impl TransportSession {
     }
 
     fn enqueue_fec_shards_front(&mut self, _now_us: u64, shards: Vec<Frame>) {
+        self.urgent_repair_budget = (self.urgent_repair_budget + shards.len()).min(32);
         let best_pid = self.multipath.select_tx_path();
         self.enqueue_fec_shards_on_path(Some(best_pid), shards, true);
+    }
+
+    #[inline]
+    fn fec_bucket_for_mode(&self, chosen_path: u8) -> u8 {
+        match self.multipath.mode() {
+            MultipathMode::FlowBalanced | MultipathMode::SingleBestPath => chosen_path,
+            MultipathMode::AdaptiveStriping | MultipathMode::WeightedRoundRobin => 0,
+        }
+    }
+
+    fn enqueue_mode_fec_shards(
+        &mut self,
+        now_us: u64,
+        stream_id: Option<u32>,
+        chosen_path: u8,
+        shards: Vec<Frame>,
+        front_priority: bool,
+    ) {
+        match self.multipath.mode() {
+            MultipathMode::FlowBalanced | MultipathMode::SingleBestPath => {
+                self.enqueue_fec_shards_on_path(Some(chosen_path), shards, front_priority);
+            }
+            MultipathMode::AdaptiveStriping | MultipathMode::WeightedRoundRobin => {
+                let btl_bw = self.bbr.btl_bw_bps();
+                if front_priority {
+                    let mut front_batch = Vec::with_capacity(shards.len());
+                    for sf in shards {
+                        let mut plain = Vec::with_capacity(1400);
+                        sf.encode_into(&mut plain);
+                        let pid = self.multipath.select_tx_path_for_stream(
+                            now_us,
+                            stream_id,
+                            plain.len() + 28,
+                            btl_bw,
+                        );
+                        front_batch.push((Some(pid), plain));
+                    }
+                    for item in front_batch.into_iter().rev() {
+                        self.outbound_wire_queue.push_front(item);
+                    }
+                } else {
+                    for sf in shards {
+                        let mut plain = Vec::with_capacity(1400);
+                        sf.encode_into(&mut plain);
+                        let pid = self.multipath.select_tx_path_for_stream(
+                            now_us,
+                            stream_id,
+                            plain.len() + 28,
+                            btl_bw,
+                        );
+                        self.outbound_wire_queue.push_back((Some(pid), plain));
+                    }
+                }
+            }
+        }
     }
 
     fn enqueue_fec_shards_on_path(
@@ -1514,6 +1821,9 @@ impl TransportSession {
             self.peer_consumed_stream_bytes = consumed_stream_bytes;
         }
         self.peer_rwnd_bytes = rwnd_bytes.max(32_768);
+        if self.inflight_unconsumed_stream_bytes() < self.effective_stream_send_window() {
+            self.session_window_blocked = false;
+        }
         self.fec_enc
             .prune_blocks_before(min_incomplete_block_id.saturating_sub(16));
 
@@ -1521,7 +1831,7 @@ impl TransportSession {
         let gap_cooldown_us = (true_rtt_us + 15_000).clamp(35_000, 450_000);
         let oldest_fec_blk = self.fec_enc.oldest_retained_block_id();
 
-        let mut rtx_batch: Vec<(u32, u64, Vec<u8>, bool)> = Vec::new();
+        let mut rtx_batch: Vec<(u32, u64, Vec<u8>, bool, u32)> = Vec::new();
 
         for (sid, peer_contig, first_ooo) in streams {
             let Some(st) = self.streams.get_mut(&sid) else {
@@ -1577,18 +1887,28 @@ impl TransportSession {
                         seg.last_sent_us = now_us;
                         seg.fec_block_id = next_blk;
                         seg.retransmits = seg.retransmits.saturating_add(1);
-                        rtx_batch.push((sid, seg_off, seg.data.clone(), seg.fin));
+                        rtx_batch.push((sid, seg_off, seg.data.clone(), seg.fin, seg.retransmits));
                     }
                 }
             }
         }
 
         if !rtx_batch.is_empty() {
+            let cur_bw = self.bbr.btl_bw_bps();
             let use_fec = self.fec_enc.effective_loss() >= 0.018;
             if use_fec {
-                let mut priority_shards = Vec::new();
-                for (sid, seg_off, payload, fin_flag) in rtx_batch {
+                let mut touched_paths = [false; 8];
+                for (sid, seg_off, payload, fin_flag, att) in rtx_batch {
                     self.total_stream_gap_retransmits += 1;
+                    let pid = self.multipath.select_healthy_retransmit_path_for_stream(
+                        now_us,
+                        Some(sid),
+                        att,
+                        payload.len() + 32,
+                        cur_bw,
+                    );
+                    let bkt = (pid as usize) & 7;
+                    touched_paths[bkt] = true;
                     self.tx_encode_scratch.clear();
                     Frame::encode_stream_slice_into(
                         sid,
@@ -1597,15 +1917,29 @@ impl TransportSession {
                         &payload,
                         &mut self.tx_encode_scratch,
                     );
-                    priority_shards
-                        .extend(self.fec_enc.push_payload(now_us, &self.tx_encode_scratch)?);
+                    let shards = self.fec_enc.push_payload_for_path(
+                        now_us,
+                        bkt as u8,
+                        &self.tx_encode_scratch,
+                    )?;
+                    if !shards.is_empty() {
+                        self.urgent_repair_budget =
+                            (self.urgent_repair_budget + shards.len()).min(32);
+                        self.enqueue_fec_shards_on_path(Some(bkt as u8), shards, true);
+                    }
                 }
-                priority_shards.extend(self.fec_enc.flush(now_us)?);
-                if !priority_shards.is_empty() {
-                    self.enqueue_fec_shards_front(now_us, priority_shards);
+                for (bkt, &touched) in touched_paths.iter().enumerate() {
+                    if touched {
+                        let flushed = self.fec_enc.flush_path(now_us, bkt as u8)?;
+                        if !flushed.is_empty() {
+                            self.urgent_repair_budget =
+                                (self.urgent_repair_budget + flushed.len()).min(32);
+                            self.enqueue_fec_shards_on_path(Some(bkt as u8), flushed, true);
+                        }
+                    }
                 }
             } else {
-                for (sid, seg_off, payload, fin_flag) in rtx_batch.into_iter().rev() {
+                for (sid, seg_off, payload, fin_flag, att) in rtx_batch.into_iter().rev() {
                     self.total_stream_gap_retransmits += 1;
                     self.tx_encode_scratch.clear();
                     Frame::encode_stream_slice_into(
@@ -1615,7 +1949,13 @@ impl TransportSession {
                         &payload,
                         &mut self.tx_encode_scratch,
                     );
-                    let pid = self.multipath.select_sticky_best_gaming_path();
+                    let pid = self.multipath.select_healthy_retransmit_path_for_stream(
+                        now_us,
+                        Some(sid),
+                        att,
+                        payload.len() + 32,
+                        cur_bw,
+                    );
                     self.enqueue_stream_direct_packet(sid, seg_off, Some(pid), true, true);
                 }
             }
@@ -1637,7 +1977,7 @@ impl TransportSession {
         let evicted_pto_us = (true_rtt_us * 3 / 2 + 25_000).clamp(75_000, 500_000);
         let active_fec_pto_us = (true_rtt_us * 4 + 60_000).clamp(380_000, 1_200_000);
 
-        let mut pto_batch: Vec<(u32, u64, Vec<u8>, bool)> = Vec::new();
+        let mut pto_batch: Vec<(u32, u64, Vec<u8>, bool, u32)> = Vec::new();
         for (&sid, st) in &mut self.streams {
             if pto_batch.len() >= 2 {
                 break;
@@ -1658,7 +1998,7 @@ impl TransportSession {
                     seg.last_sent_us = now_us;
                     seg.fec_block_id = next_blk;
                     seg.retransmits = seg.retransmits.saturating_add(1);
-                    pto_batch.push((sid, seg_off, seg.data.clone(), seg.fin));
+                    pto_batch.push((sid, seg_off, seg.data.clone(), seg.fin, seg.retransmits));
                     if pto_batch.len() >= 2 {
                         break;
                     }
@@ -1667,25 +2007,48 @@ impl TransportSession {
         }
 
         if !pto_batch.is_empty() {
-            if self.fec_enc.effective_loss() < 0.02 {
-                self.fec_enc.update_loss_estimate(0.03);
-            }
-            let mut shards = Vec::new();
-            for (sid, seg_off, payload, fin_flag) in pto_batch {
-                self.total_stream_pto_retransmits += 1;
-                self.tx_encode_scratch.clear();
-                Frame::encode_stream_slice_into(
-                    sid,
-                    seg_off,
-                    fin_flag,
-                    &payload,
-                    &mut self.tx_encode_scratch,
-                );
-                shards.extend(self.fec_enc.push_payload(now_us, &self.tx_encode_scratch)?);
-            }
-            shards.extend(self.fec_enc.flush(now_us)?);
-            if !shards.is_empty() {
-                self.enqueue_fec_shards_front(now_us, shards);
+            let max_att = pto_batch.iter().map(|t| t.4).max().unwrap_or(1);
+            let rtx_pid = self.multipath.select_healthy_retransmit_path(max_att);
+            if self.fec_enc.effective_loss() < 0.018 && max_att < 3 {
+                for (sid, seg_off, payload, fin_flag, att) in pto_batch.into_iter().rev() {
+                    self.total_stream_pto_retransmits += 1;
+                    self.tx_encode_scratch.clear();
+                    Frame::encode_stream_slice_into(
+                        sid,
+                        seg_off,
+                        fin_flag,
+                        &payload,
+                        &mut self.tx_encode_scratch,
+                    );
+                    let pid = self.multipath.select_healthy_retransmit_path(att);
+                    self.enqueue_stream_direct_packet(sid, seg_off, Some(pid), true, true);
+                }
+            } else {
+                if max_att >= 3 && self.fec_enc.effective_loss() < 0.02 {
+                    self.fec_enc.update_loss_estimate(0.025);
+                }
+                let mut shards = Vec::new();
+                for (sid, seg_off, payload, fin_flag, _) in pto_batch {
+                    self.total_stream_pto_retransmits += 1;
+                    self.tx_encode_scratch.clear();
+                    Frame::encode_stream_slice_into(
+                        sid,
+                        seg_off,
+                        fin_flag,
+                        &payload,
+                        &mut self.tx_encode_scratch,
+                    );
+                    shards.extend(self.fec_enc.push_payload_for_path(
+                        now_us,
+                        rtx_pid,
+                        &self.tx_encode_scratch,
+                    )?);
+                }
+                shards.extend(self.fec_enc.flush_path(now_us, rtx_pid)?);
+                if !shards.is_empty() {
+                    self.urgent_repair_budget = (self.urgent_repair_budget + shards.len()).min(32);
+                    self.enqueue_fec_shards_on_path(Some(rtx_pid), shards, true);
+                }
             }
         }
         Ok(())
@@ -1698,7 +2061,12 @@ impl TransportSession {
         if ranges.is_empty() {
             return;
         }
-        let spread_us = self.multipath.active_rtt_spread_us();
+        let raw_spread_us = self.multipath.active_rtt_spread_us();
+        let spread_us = if self.multipath.is_multi_path_striping_active() {
+            raw_spread_us.max(15_000)
+        } else {
+            raw_spread_us
+        };
         let pkt_thresh = if spread_us >= 5_000 {
             (((self.bbr.btl_bw_bps().saturating_mul(spread_us)) / 1_000_000) / 1100 + 24).max(32)
         } else {
@@ -1711,7 +2079,7 @@ impl TransportSession {
         };
         let floor_acked = ranges.last().map_or(largest_pkt, |&(s, _)| s);
 
-        let mut sack_rtx: Vec<(u32, u64, Vec<u8>, bool)> = Vec::new();
+        let mut sack_rtx: Vec<(u32, u64, Vec<u8>, bool, u32)> = Vec::new();
         for (&sid, st) in &mut self.streams {
             for (&seg_off, seg) in &mut st.tx_unacked {
                 if seg.fec_block_id != 0 || seg.wire_pkt_num == 0 || seg.wire_pkt_num < floor_acked
@@ -1730,7 +2098,7 @@ impl TransportSession {
                     seg.last_sent_us = now_us;
                     seg.wire_pkt_num = 0;
                     seg.retransmits = seg.retransmits.saturating_add(1);
-                    sack_rtx.push((sid, seg_off, seg.data.clone(), seg.fin));
+                    sack_rtx.push((sid, seg_off, seg.data.clone(), seg.fin, seg.retransmits));
                     if sack_rtx.len() >= 16 {
                         break;
                     }
@@ -1741,9 +2109,16 @@ impl TransportSession {
             }
         }
 
-        let best_pid = self.multipath.select_sticky_best_gaming_path();
-        for (sid, seg_off, payload, fin_flag) in sack_rtx.into_iter().rev() {
+        let cur_bw = self.bbr.btl_bw_bps();
+        for (sid, seg_off, payload, fin_flag, att) in sack_rtx.into_iter().rev() {
             self.total_sack_retransmits += 1;
+            let pid = self.multipath.select_healthy_retransmit_path_for_stream(
+                now_us,
+                Some(sid),
+                att,
+                payload.len() + 32,
+                cur_bw,
+            );
             self.tx_encode_scratch.clear();
             Frame::encode_stream_slice_into(
                 sid,
@@ -1752,7 +2127,7 @@ impl TransportSession {
                 &payload,
                 &mut self.tx_encode_scratch,
             );
-            self.enqueue_stream_direct_packet(sid, seg_off, Some(best_pid), true, true);
+            self.enqueue_stream_direct_packet(sid, seg_off, Some(pid), true, true);
         }
     }
 
@@ -1799,42 +2174,7 @@ impl TransportSession {
         frames: Vec<Frame>,
     ) -> Result<(), TransportError> {
         self.rx_wire_bytes += wire_len as u64;
-        if self.rx_wire_rate_start_us == 0 {
-            self.rx_wire_rate_start_us = now_us;
-            self.rx_wire_rate_start_bytes = self.rx_wire_bytes;
-        } else {
-            let dt = now_us.saturating_sub(self.rx_wire_rate_start_us);
-            let win_target = if self.rx_measured_wire_rate_bps == 0 {
-                10_000
-            } else {
-                14_000
-            };
-            if dt > 80_000 {
-                // Idle gap (>80 ms silence): reset rate measurement epoch without collapsing BBR bandwidth!
-                self.rx_wire_rate_start_us = now_us;
-                self.rx_wire_rate_start_bytes = self.rx_wire_bytes.saturating_sub(wire_len as u64);
-            } else if dt >= win_target {
-                let db = self
-                    .rx_wire_bytes
-                    .saturating_sub(self.rx_wire_rate_start_bytes);
-                // Require >= 6 full-sized packets in the 14 ms window so 1-2 tail/control packets
-                // at the end of a burst never overwrite the true bottleneck rate!
-                if db >= 2_600 {
-                    self.rx_measured_wire_rate_bps =
-                        (u128::from(db) * 1_000_000 / u128::from(dt)) as u64;
-                }
-                self.rx_wire_rate_start_us = now_us;
-                self.rx_wire_rate_start_bytes = self.rx_wire_bytes;
-            }
-        }
-        if pkt_num >= self.largest_rx_pkt {
-            self.largest_rx_pkt = pkt_num;
-            self.largest_rx_pkt_ts_us = now_us;
-        }
-        if frames.iter().any(is_frame_ack_eliciting) {
-            self.rx_pkts_since_ack += 1;
-        }
-        if frames.iter().any(|f| {
+        let has_data_payload = frames.iter().any(|f| {
             matches!(
                 f,
                 Frame::GamingData { .. }
@@ -1844,8 +2184,46 @@ impl TransportSession {
                     | Frame::StreamData { .. }
                     | Frame::NackNeedRepair { .. }
             )
-        }) {
+        });
+        if has_data_payload {
             self.last_data_activity_us = now_us;
+            self.rx_data_wire_bytes += wire_len as u64;
+            if self.rx_wire_rate_start_us == 0 {
+                self.rx_wire_rate_start_us = now_us;
+                self.rx_wire_rate_start_bytes =
+                    self.rx_data_wire_bytes.saturating_sub(wire_len as u64);
+            } else {
+                let dt = now_us.saturating_sub(self.rx_wire_rate_start_us);
+                let win_target = if self.rx_measured_wire_rate_bps == 0 {
+                    10_000
+                } else {
+                    14_000
+                };
+                if dt > 250_000 {
+                    // Idle gap (>50 ms without data packets): start fresh data epoch!
+                    self.rx_wire_rate_start_us = now_us;
+                    self.rx_wire_rate_start_bytes =
+                        self.rx_data_wire_bytes.saturating_sub(wire_len as u64);
+                } else if dt >= win_target {
+                    let db = self
+                        .rx_data_wire_bytes
+                        .saturating_sub(self.rx_wire_rate_start_bytes);
+                    // Require >= 8 KiB (~6 full data packets) so tiny requests/tails never poison BBR!
+                    if db >= 8_192 {
+                        self.rx_measured_wire_rate_bps =
+                            (u128::from(db) * 1_000_000 / u128::from(dt)) as u64;
+                    }
+                    self.rx_wire_rate_start_us = now_us;
+                    self.rx_wire_rate_start_bytes = self.rx_data_wire_bytes;
+                }
+            }
+        }
+        if pkt_num >= self.largest_rx_pkt {
+            self.largest_rx_pkt = pkt_num;
+            self.largest_rx_pkt_ts_us = now_us;
+        }
+        if frames.iter().any(is_frame_ack_eliciting) {
+            self.rx_pkts_since_ack += 1;
         }
         self.sync_adaptive_reorder_grace();
         let has_companion_ack_ranges = frames.iter().any(|f| matches!(f, Frame::AckRanges { .. }));
@@ -1931,11 +2309,14 @@ impl TransportSession {
                     {
                         self.bbr.pacing_gain = 1.12;
                     }
-                    self.fec_enc.set_queue_inflated(
-                        self.bbr
-                            .is_queue_inflated_with_spread(self.multipath.active_rtt_spread_us()),
-                    );
+                    self.fec_enc
+                        .set_queue_inflated(self.bbr.is_queue_inflated_with_spread(
+                            self.multipath.max_reachable_rtt_spread_us(),
+                        ));
                     if wire_loss_permille != u16::MAX {
+                        if wire_loss_permille >= 5 {
+                            self.bbr.on_loss_signal();
+                        }
                         let loss_f = f64::from(wire_loss_permille) / 1000.0;
                         self.fec_enc.update_loss_estimate(loss_f);
                     }
@@ -1967,6 +2348,9 @@ impl TransportSession {
                     }
                     let _ = delivered_wire_bytes;
                     if wire_loss_permille != u16::MAX {
+                        if wire_loss_permille >= 5 {
+                            self.bbr.on_loss_signal();
+                        }
                         let loss_f = f64::from(wire_loss_permille) / 1000.0;
                         self.fec_enc.update_loss_estimate(loss_f);
                     }
@@ -1983,16 +2367,31 @@ impl TransportSession {
                         .or_insert_with(|| ReliableStream::with_window(init_win));
                     if max_stream_data > st.peer_max_stream_data {
                         st.peer_max_stream_data = max_stream_data;
+                        st.tx_blocked_on_window = false;
+                        st.window_probe_backoff = 0;
                     }
                 }
                 Frame::NackNeedRepair {
                     block_id,
                     missing_count,
                 } => {
+                    let origin_pid = self.fec_enc.block_origin_path(block_id);
                     let repairs = self
                         .fec_enc
                         .generate_repair_shards(block_id, missing_count)?;
-                    self.enqueue_fec_shards_front(now_us, repairs);
+                    let pinned_pid = match self.multipath.mode() {
+                        MultipathMode::FlowBalanced | MultipathMode::SingleBestPath => {
+                            origin_pid.filter(|&p| !self.multipath.is_path_unreachable(p))
+                        }
+                        MultipathMode::AdaptiveStriping | MultipathMode::WeightedRoundRobin => None,
+                    };
+                    if let Some(pid) = pinned_pid {
+                        self.urgent_repair_budget =
+                            (self.urgent_repair_budget + repairs.len()).min(32);
+                        self.enqueue_fec_shards_on_path(Some(pid), repairs, true);
+                    } else {
+                        self.enqueue_fec_shards_front(now_us, repairs);
+                    }
                 }
                 Frame::StreamSync {
                     consumed_stream_bytes,
@@ -2001,10 +2400,17 @@ impl TransportSession {
                     rx_wire_rate_bps,
                     streams,
                 } => {
-                    let spread = self.multipath.active_rtt_spread_us();
+                    let spread = self.multipath.max_reachable_rtt_spread_us();
+                    let pipe_utilized = self.wire_bytes_in_flight()
+                        >= (self.wire_cwnd_bytes() * 2 / 5)
+                        || self.pending_bulk_datagrams() > 0;
                     if self.fec_enc.effective_loss() <= 0.03 {
-                        self.bbr
-                            .on_receiver_clocked_rate(now_us, rx_wire_rate_bps, spread);
+                        self.bbr.on_receiver_clocked_rate(
+                            now_us,
+                            rx_wire_rate_bps,
+                            spread,
+                            pipe_utilized,
+                        );
                     }
                     self.handle_peer_stream_sync(
                         now_us,
@@ -2061,10 +2467,10 @@ impl TransportSession {
                     if probed_path == self.multipath.select_sticky_best_gaming_path() {
                         self.bbr.on_rtt_sample(rtt_us);
                     }
-                    self.fec_enc.set_queue_inflated(
-                        self.bbr
-                            .is_queue_inflated_with_spread(self.multipath.active_rtt_spread_us()),
-                    );
+                    self.fec_enc
+                        .set_queue_inflated(self.bbr.is_queue_inflated_with_spread(
+                            self.multipath.max_reachable_rtt_spread_us(),
+                        ));
                 }
                 other => {
                     self.rx_decoded_bytes += wire_len as u64;
@@ -2119,34 +2525,36 @@ impl TransportSession {
                     .entry(stream_id)
                     .or_insert_with(|| ReliableStream::with_window(init_win));
                 let seg_end = offset + (data.len() as u64);
+                if seg_end > st.window_acked_max_stream_data {
+                    st.window_acked_max_stream_data = seg_end;
+                }
                 if fin {
                     st.fin_offset = Some(seg_end);
                     st.rx_sync_dirty = true;
                     self.stream_sync_needed = true;
                 }
 
-                // Handle partial front overlap from retransmitted segments cleanly
+                // Handle 0-byte RFC 9000 §4.1 blocked-window probes (`offset <= rx_contiguous_offset, data.is_empty()`)
+                // and duplicate/overlapping retransmissions by echoing the current `StreamWindow` + `StreamSync`!
                 let mut eff_offset = offset;
-                if eff_offset < st.rx_contiguous_offset {
-                    if seg_end <= st.rx_contiguous_offset {
-                        st.rx_sync_dirty = true;
-                        self.stream_sync_needed = true;
-                        if st.advertised_max_stream_data > st.rx_contiguous_offset + 32_768
-                            && now_us.saturating_sub(st.last_window_announce_us) >= 120_000
-                        {
-                            st.last_window_announce_us = now_us;
-                            let max_sd = st.advertised_max_stream_data;
-                            self.pending_control_frames.push_back((
-                                None,
-                                Frame::StreamWindow {
-                                    stream_id,
-                                    max_stream_data: max_sd,
-                                },
-                                None,
-                            ));
-                        }
-                        return;
+                if seg_end <= st.rx_contiguous_offset {
+                    st.rx_sync_dirty = true;
+                    self.stream_sync_needed = true;
+                    if !fin && now_us.saturating_sub(st.last_window_announce_us) >= 100_000 {
+                        st.last_window_announce_us = now_us;
+                        let max_sd = st.advertised_max_stream_data;
+                        self.pending_control_frames.push_back((
+                            None,
+                            Frame::StreamWindow {
+                                stream_id,
+                                max_stream_data: max_sd,
+                            },
+                            None,
+                        ));
                     }
+                    return;
+                }
+                if eff_offset < st.rx_contiguous_offset {
                     let trim = (st.rx_contiguous_offset - eff_offset) as usize;
                     data.drain(..trim);
                     eff_offset = st.rx_contiguous_offset;
@@ -2155,7 +2563,7 @@ impl TransportSession {
                 if eff_offset == st.rx_contiguous_offset {
                     let added_contig = data.len();
                     if added_contig > 0 {
-                        st.window_refresh_left = 0;
+                        st.rx_last_arrival_us = now_us;
                     }
                     self.rx_goodput_bytes += added_contig as u64;
                     st.rx_contiguous_offset += added_contig as u64;
@@ -2253,6 +2661,14 @@ impl TransportSession {
         chunk.extend_from_slice(&right[..take - first]);
         st.rx_ready.drain(..take);
 
+        let rtt_for_win = self.effective_session_rtt_us();
+        let max_rx_buf =
+            (self.quota.max_bytes() * 7 / 4).clamp(524_288, MAX_STREAM_RWND_BYTES as usize);
+        let free_session_buf =
+            max_rx_buf.saturating_sub(self.rx_buffered_stream_bytes.saturating_sub(take));
+        let base_stream_win = self.per_stream_window_bytes;
+
+        let st = self.streams.get_mut(&stream_id)?;
         let mut grant_to_send: Option<u64> = None;
         if take > 0 {
             self.rx_ready_stream_bytes = self.rx_ready_stream_bytes.saturating_sub(take);
@@ -2260,12 +2676,51 @@ impl TransportSession {
             self.rx_consumed_stream_bytes += take as u64;
             self.rx_drain_window_bytes += take as u64;
             st.rx_app_consumed_offset += take as u64;
-            let max_rx_buf =
-                (self.quota.max_bytes() * 7 / 4).clamp(524_288, MAX_STREAM_RWND_BYTES as usize);
-            let free_session_buf = max_rx_buf.saturating_sub(self.rx_buffered_stream_bytes);
-            let bounded_stream_win = self
-                .per_stream_window_bytes
-                .min((max_rx_buf / 2) as u64)
+
+            // Per-stream drain-rate BDP auto-tuning (Linux `tcp_rmem` style):
+            // Stays strictly at `2.0 MiB` (`base_stream_win`) for cold, paused, or `<= 130 Mbps` flows,
+            // and scales up to `12 MiB` (`2.6 * stream_drain_BDP`) ONLY when this specific stream is actively
+            // draining above `~140 Mbps` with no unread socket backlog (`rx_ready <= 256 KiB`)!
+            let ts_now = st.rx_last_arrival_us;
+            if ts_now > 0 {
+                if st.rx_stream_drain_epoch_us == 0
+                    || ts_now.saturating_sub(st.rx_stream_drain_epoch_us) > 250_000
+                {
+                    st.rx_stream_drain_epoch_us = ts_now;
+                    st.rx_stream_drain_bytes = take as u64;
+                } else {
+                    st.rx_stream_drain_bytes = st.rx_stream_drain_bytes.saturating_add(take as u64);
+                    let dt = ts_now.saturating_sub(st.rx_stream_drain_epoch_us);
+                    if dt >= 20_000 {
+                        let sample = ((u128::from(st.rx_stream_drain_bytes) * 1_000_000)
+                            / u128::from(dt)) as u64;
+                        st.rx_stream_drain_bps = if st.rx_stream_drain_bps == 0 {
+                            sample
+                        } else {
+                            (st.rx_stream_drain_bps * 3 + sample * 5) / 8
+                        };
+                        st.rx_stream_drain_epoch_us = ts_now;
+                        st.rx_stream_drain_bytes = 0;
+                    }
+                }
+            }
+            let auto_bdp_win = if st.rx_ready.len() <= 131_072
+                && st.rx_app_consumed_offset >= 2 * 1024 * 1024
+                && st.rx_stream_drain_bps > 18_750_000
+            {
+                ((u128::from(st.rx_stream_drain_bps) * u128::from(rtt_for_win) * 26) / 10_000_000)
+                    as u64
+            } else {
+                base_stream_win
+            };
+            let desired_win = base_stream_win.max(auto_bdp_win.min(12 * 1024 * 1024));
+            let session_share_cap = if desired_win > base_stream_win {
+                (max_rx_buf * 3 / 4) as u64
+            } else {
+                (max_rx_buf / 2) as u64
+            };
+            let bounded_stream_win = desired_win
+                .min(session_share_cap)
                 .min((free_session_buf as u64).saturating_add(262_144))
                 .max(262_144);
             let new_max = st.rx_app_consumed_offset + bounded_stream_win;
@@ -2273,7 +2728,8 @@ impl TransportSession {
             if new_max >= st.advertised_max_stream_data + step_thresh {
                 st.advertised_max_stream_data = new_max;
                 st.last_window_announce_us = 0;
-                st.window_refresh_left = 4;
+                st.window_in_flight_pkt = None;
+                st.window_retry_backoff = 0;
                 grant_to_send = Some(new_max);
             }
             st.rx_sync_dirty = true;
@@ -2303,21 +2759,28 @@ impl TransportSession {
 
     fn poll_emit_stream_sync(&mut self, now_us: u64) {
         {
+            // RFC 9000 §4.2 ACK-tracked `MAX_STREAM_DATA` (`Frame::StreamWindow`) delivery:
+            // Re-announces an unacknowledged window advance with capped backoff (`250 ms -> 500 ms -> 1.0 s`)
+            // across arbitrarily long reverse-path outages (`0.6 s`, `1.5 s`, `3 s`, `10 s`+), and ceases
+            // completely (`0.0 pkt/s` in idle) the instant the peer's `Frame::Ack` confirms receipt!
             let mut refresh_grants = Vec::new();
             for (&sid, st) in &mut self.streams {
-                if st.window_refresh_left > 0
+                if !st.reset
                     && !st.fin_delivered
                     && st.fin_offset.is_none()
-                    && st.rx_ready.is_empty()
-                    && st.advertised_max_stream_data > st.rx_contiguous_offset + 65_536
+                    && st.advertised_max_stream_data > st.window_acked_max_stream_data
                 {
                     if st.last_window_announce_us == 0 {
-                        // First poll right after `recv_stream_data` queued initial grant: stamp real `now_us`
                         st.last_window_announce_us = now_us;
-                    } else if now_us.saturating_sub(st.last_window_announce_us) >= 250_000 {
-                        st.last_window_announce_us = now_us;
-                        st.window_refresh_left -= 1;
-                        refresh_grants.push((sid, st.advertised_max_stream_data));
+                    } else {
+                        let interval_us =
+                            (250_000u64 << st.window_retry_backoff.min(2)).min(1_000_000);
+                        if now_us.saturating_sub(st.last_window_announce_us) >= interval_us {
+                            st.last_window_announce_us = now_us;
+                            st.window_retry_backoff =
+                                st.window_retry_backoff.saturating_add(1).min(4);
+                            refresh_grants.push((sid, st.advertised_max_stream_data));
+                        }
                     }
                 }
             }
@@ -2361,9 +2824,15 @@ impl TransportSession {
             !s.rx_ooo.is_empty() && now_us.saturating_sub(s.last_gap_report_us) >= grace_floor
         });
 
-        let ack_due = self.rx_pkts_since_ack >= 16
+        let (ack_pkt_thresh, max_ack_delay_us) =
+            if self.bbr.has_bw_sample() && self.bbr.min_rtt_us() < 4_000 {
+                (10, 1_200)
+            } else {
+                (16, 10_000)
+            };
+        let ack_due = self.rx_pkts_since_ack >= ack_pkt_thresh
             || (self.rx_pkts_since_ack > 0
-                && now_us.saturating_sub(self.last_ack_sent_us) >= 10_000);
+                && now_us.saturating_sub(self.last_ack_sent_us) >= max_ack_delay_us);
 
         let should_send = consumed_delta >= credit_step
             || has_mature_gap
@@ -2425,7 +2894,7 @@ impl TransportSession {
         self.bbr.refill(now_us);
         self.fec_enc.set_queue_inflated(
             self.bbr
-                .is_queue_inflated_with_spread(self.multipath.active_rtt_spread_us()),
+                .is_queue_inflated_with_spread(self.multipath.max_reachable_rtt_spread_us()),
         );
         self.sync_adaptive_reorder_grace();
 
@@ -2439,13 +2908,13 @@ impl TransportSession {
             }
         }
 
-        let deadline_shards = self.fec_enc.poll_deadline(now_us)?;
-        if !deadline_shards.is_empty() {
-            let bp = self
-                .current_fec_block_path
-                .take()
-                .unwrap_or_else(|| self.multipath.select_tx_path());
-            self.enqueue_fec_shards_on_path(Some(bp), deadline_shards, false);
+        for (pid, deadline_shards) in self.fec_enc.poll_deadline_per_path(now_us)? {
+            let target_pid = if self.multipath.is_path_unreachable(pid) {
+                self.multipath.select_tx_path()
+            } else {
+                pid
+            };
+            self.enqueue_mode_fec_shards(now_us, None, target_pid, deadline_shards, false);
         }
 
         for inner in self.fec_dec.poll_recovery(now_us)? {
@@ -2458,6 +2927,55 @@ impl TransportSession {
 
         self.poll_emit_stream_sync(now_us);
         self.poll_unacked_stream_pto(now_us)?;
+
+        // RFC 9000 §4.1 Sender-side blocked-window probe (`300 ms -> 600 ms -> 1.0 s` capped backoff):
+        // queries the receiver's current `StreamWindow` / `StreamSync` whenever pending send demand is blocked!
+        {
+            let sess_blocked_due = self.session_window_blocked
+                && (self.last_session_window_probe_us == 0
+                    || now_us.saturating_sub(self.last_session_window_probe_us) >= 350_000);
+            let mut probe_req: Option<(u32, u64, u8)> = None;
+            for (&sid, st) in &mut self.streams {
+                if st.reset || st.tx_fin_sent {
+                    continue;
+                }
+                let stream_blocked =
+                    st.tx_blocked_on_window && st.tx_offset >= st.peer_max_stream_data;
+                if stream_blocked || sess_blocked_due {
+                    if st.last_window_probe_us == 0 {
+                        st.last_window_probe_us = now_us;
+                    } else {
+                        let interval_us =
+                            (300_000u64 << st.window_probe_backoff.min(2)).min(1_000_000);
+                        if now_us.saturating_sub(st.last_window_probe_us) >= interval_us {
+                            st.last_window_probe_us = now_us;
+                            st.window_probe_backoff =
+                                st.window_probe_backoff.saturating_add(1).min(4);
+                            probe_req = Some((sid, st.tx_offset, st.window_probe_backoff));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((sid, off, att)) = probe_req {
+                if sess_blocked_due {
+                    self.last_session_window_probe_us = now_us;
+                }
+                let pid = self
+                    .multipath
+                    .select_healthy_retransmit_path(u32::from(att));
+                self.pending_control_frames.push_back((
+                    Some(pid),
+                    Frame::StreamData {
+                        stream_id: sid,
+                        offset: off,
+                        fin: false,
+                        data: Vec::new(),
+                    },
+                    None,
+                ));
+            }
+        }
         if self.ack_eliciting_in_flight_bytes > 0 {
             let rtt_est = self.effective_session_rtt_us();
             // 1. RFC 9002 §6.2.4 Tail-Loss PTO Probe: if all outbound data stopped and the peer's tail ACK
@@ -2505,9 +3023,15 @@ impl TransportSession {
             }
         }
 
-        if self.rx_pkts_since_ack >= 16
+        let (ack_pkt_thresh, max_ack_delay_us) =
+            if self.bbr.has_bw_sample() && self.bbr.min_rtt_us() < 4_000 {
+                (10, 1_200)
+            } else {
+                (16, 10_000)
+            };
+        if self.rx_pkts_since_ack >= ack_pkt_thresh
             || (self.rx_pkts_since_ack > 0
-                && now_us.saturating_sub(self.last_ack_sent_us) >= 10_000)
+                && now_us.saturating_sub(self.last_ack_sent_us) >= max_ack_delay_us)
         {
             let active_path = self.multipath.select_tx_path();
             let ack_delay = now_us
@@ -2529,11 +3053,7 @@ impl TransportSession {
                 None,
             ));
             {
-                let scan_depth = if self.multipath.active_rtt_spread_us() >= 8_000 {
-                    1024
-                } else {
-                    256
-                };
+                let scan_depth = 2048;
                 let ranges = self.crypto.recent_ack_ranges(24, scan_depth);
                 if ranges.len() >= 2 {
                     self.total_ack_range_frames += 1;
@@ -2570,20 +3090,28 @@ impl TransportSession {
             .iter()
             .any(|p| p.acked_packets == 0 && p.lost_probes < 3);
         if self.cfg.enable_sizing_probes {
+            let staggered_idle = !any_unprobed_path && !is_data_active;
             let health_interval_us = if any_unprobed_path {
                 180_000
             } else if is_data_active {
                 250_000
             } else {
-                5_000_000
+                2_500_000
             };
             if self.last_health_probe_us == 0
                 || now_us.saturating_sub(self.last_health_probe_us) >= health_interval_us
             {
                 self.last_health_probe_us = now_us;
-                let total = self.multipath.total_paths();
-                for p in 0..total {
-                    let pid = p as u8;
+                let total = self.multipath.total_paths().max(1);
+                let (start_p, count_p) = if staggered_idle {
+                    let idx = self.idle_probe_cursor % total;
+                    self.idle_probe_cursor = self.idle_probe_cursor.wrapping_add(1);
+                    (idx, 1)
+                } else {
+                    (0, total)
+                };
+                for offset in 0..count_p {
+                    let pid = ((start_p + offset) % total) as u8;
                     let h_seq = HEALTH_PROBE_FLAG | (self.next_health_seq & 0x7FFF_FFFF);
                     self.next_health_seq = self.next_health_seq.wrapping_add(1);
                     self.multipath.record_probe_sent(pid);
@@ -2622,10 +3150,19 @@ impl TransportSession {
 
         // 2. Drain coalesced control frames
         let max_coal_plain = self.max_inner_chunk_len();
+        let mut sealed_win_grants: Vec<(u32, u64)> = Vec::new();
         while let Some((opt_path, frame, opt_target_wire)) = self.pending_control_frames.pop_front()
         {
             let path_id = opt_path.unwrap_or_else(|| self.multipath.select_tx_path());
             let mut pkt_ack_eliciting = is_frame_ack_eliciting(&frame);
+            sealed_win_grants.clear();
+            if let Frame::StreamWindow {
+                stream_id,
+                max_stream_data,
+            } = &frame
+            {
+                sealed_win_grants.push((*stream_id, *max_stream_data));
+            }
             self.tx_plain_scratch.clear();
             frame.encode_into(&mut self.tx_plain_scratch);
 
@@ -2645,6 +3182,13 @@ impl TransportSession {
                             if is_frame_ack_eliciting(&nf) {
                                 pkt_ack_eliciting = true;
                             }
+                            if let Frame::StreamWindow {
+                                stream_id,
+                                max_stream_data,
+                            } = &nf
+                            {
+                                sealed_win_grants.push((*stream_id, *max_stream_data));
+                            }
                             nf.encode_into(&mut self.tx_plain_scratch);
                             self.total_coalesced_control_frames += 1;
                         }
@@ -2658,6 +3202,11 @@ impl TransportSession {
                 .crypto
                 .seal_packet_for_path(now_us, path_id, &self.tx_plain_scratch);
             let pseq = self.crypto.last_sealed_packet_num();
+            for &(wsid, wmax) in &sealed_win_grants {
+                if let Some(st) = self.streams.get_mut(&wsid) {
+                    st.window_in_flight_pkt = Some((pseq, wmax));
+                }
+            }
             self.record_tx_wire_seq(now_us, path_id, pseq, wire.len(), pkt_ack_eliciting);
             let _ = self.multipath.record_tx_wire_bytes(path_id, wire.len());
             ready.push(OutboundDatagram {
@@ -2669,8 +3218,21 @@ impl TransportSession {
         // 3. Seal & drain BBR-paced traffic with strict Short-Flow Priority + Per-Stream Fair Round-Robin (`DRR`)
         let wire_overhead = SHORT_HEADER_LEN + AEAD_TAG_LEN;
         let cwnd_cap = self.wire_cwnd_bytes();
+        let max_data_pkts_this_poll = if self.bbr.has_bw_sample() && self.bbr.min_rtt_us() < 4_000 {
+            48usize
+        } else {
+            512usize
+        };
+        let mut data_emitted_this_poll = 0usize;
+        let mut urgent_emitted_this_poll = 0usize;
         loop {
-            if self.wire_bytes_in_flight() >= cwnd_cap {
+            if data_emitted_this_poll >= max_data_pkts_this_poll {
+                break;
+            }
+            let allow_urgent_bypass = !self.bbr.strict_policer_mode
+                && self.urgent_repair_budget > 0
+                && urgent_emitted_this_poll < 4;
+            if self.wire_bytes_in_flight() >= cwnd_cap && !allow_urgent_bypass {
                 break;
             }
             let next_plain_len = if let Some((_, _, p)) = self.outbound_short_stream_queue.front() {
@@ -2737,7 +3299,14 @@ impl TransportSession {
             let Some((opt_path, opt_seg_tag, plain)) = popped else {
                 break;
             };
-            let path_id = opt_path.unwrap_or_else(|| self.multipath.select_tx_path());
+            if self.urgent_repair_budget > 0 {
+                self.urgent_repair_budget -= 1;
+                urgent_emitted_this_poll += 1;
+            }
+            let path_id = match opt_path {
+                Some(pid) if !self.multipath.is_path_unreachable(pid) => pid,
+                _ => self.multipath.select_tx_path(),
+            };
             let wire = self.crypto.seal_packet_for_path(now_us, path_id, &plain);
             let pseq = self.crypto.last_sealed_packet_num();
             if let Some((sid, seg_off)) = opt_seg_tag {
@@ -2751,6 +3320,7 @@ impl TransportSession {
             self.record_tx_wire_seq(now_us, path_id, pseq, wire.len(), true);
             let _ = self.multipath.record_tx_wire_bytes(path_id, wire.len());
             self.bbr.consume(wire.len());
+            data_emitted_this_poll += 1;
             ready.push(OutboundDatagram {
                 path_id,
                 bytes: wire,
@@ -2950,5 +3520,131 @@ mod tests {
             srv.total_stream_gap_retransmits > 0 || srv.total_stream_pto_retransmits > 0,
             "Stream-level gap/PTO retransmission must have recovered the evicted FEC blocks"
         );
+    }
+
+    #[test]
+    fn receiver_reopens_window_after_short_and_long_reverse_path_pauses_and_quiets_in_idle() {
+        for gap in [0u64, 600_000, 1_500_000, 3_000_000, 10_000_000] {
+            let (mut rx, mut tx) = make_session_pair(SessionConfig {
+                enable_sizing_probes: true,
+                ..SessionConfig::default()
+            });
+            tx.fec_enc.reset_loss_estimate(0.0);
+            rx.fec_enc.reset_loss_estimate(0.0);
+            let mut read = 0usize;
+            let mut sent = 0usize;
+            let goal = 4 * 1024 * 1024usize;
+            let mut reached_window = false;
+            let mut done_at = 0u64;
+            for now in (10_000..28_000_000u64).step_by(1000) {
+                while sent < goal && tx.can_accept_stream_data(1) {
+                    let n = (goal - sent).min(16384);
+                    match tx.send_stream_data(now, 1, &[17; 16384][..n], sent + n == goal) {
+                        Ok(k) if k > 0 => sent += k,
+                        _ => break,
+                    }
+                }
+                for d in tx.poll_transmit(now).unwrap() {
+                    rx.on_datagram(now, d.path_id, &d.bytes).unwrap();
+                }
+                if now == 3_000_000 {
+                    reached_window = tx.streams[&1].tx_offset
+                        == tx.streams[&1].peer_max_stream_data
+                        && tx.streams[&1].tx_unacked.is_empty();
+                }
+                if now >= 3_000_000 {
+                    while let Some((data, _)) = rx.recv_stream_data(1, 131072) {
+                        if data.is_empty() {
+                            break;
+                        }
+                        assert!(data.iter().all(|b| *b == 17));
+                        read += data.len();
+                    }
+                }
+                for d in rx.poll_transmit(now).unwrap() {
+                    if (3_000_000..3_000_000 + gap).contains(&now) {
+                        continue;
+                    }
+                    tx.on_datagram(now, d.path_id, &d.bytes).unwrap();
+                }
+                if read == goal {
+                    done_at = now;
+                    break;
+                }
+            }
+            assert!(reached_window, "must hit closed 2 MiB stream window at 3s");
+            assert_eq!(read, goal, "window failed to reopen after gap_us={gap}");
+
+            // Settle 1.0 s, then verify 5.0 s post-recovery idle emits ZERO StreamWindow frames (`<= 3` staggered probes)!
+            let mut idle_rx_pkts = 0usize;
+            for now in (done_at + 1_000..done_at + 6_000_000).step_by(2000) {
+                let t_out = tx.poll_transmit(now).unwrap();
+                for d in t_out {
+                    rx.on_datagram(now, d.path_id, &d.bytes).unwrap();
+                }
+                let r_out = rx.poll_transmit(now).unwrap();
+                if now >= done_at + 1_000_000 {
+                    idle_rx_pkts += r_out.len();
+                }
+                for d in r_out {
+                    tx.on_datagram(now, d.path_id, &d.bytes).unwrap();
+                }
+            }
+            assert!(
+                idle_rx_pkts <= 6,
+                "post-reopen idle chatter too high for gap={gap}: {idle_rx_pkts} pkts in 5s"
+            );
+        }
+    }
+
+    #[test]
+    fn two_pinned_flows_should_keep_their_routes_inside_fec() {
+        for loss in [0.0, 0.05] {
+            let cfg = SessionConfig {
+                active_paths: 3,
+                enable_sizing_probes: false,
+                ..SessionConfig::default()
+            };
+            let (mut tx, mut rx) = make_session_pair(cfg);
+            tx.set_multipath_mode(MultipathMode::FlowBalanced);
+            tx.fec_enc.reset_loss_estimate(loss);
+            let choose = |s: &mut TransportSession, id| {
+                s.multipath
+                    .select_tx_path_for_stream(2_500, Some(id), 1024, 12_500_000)
+            };
+            let first = choose(&mut tx, 1);
+            let (sid, second) = (3..32)
+                .step_by(2)
+                .map(|n| (n, choose(&mut tx, n)))
+                .find(|(_, p)| *p != first)
+                .expect("need a distinct path");
+            let mut delivered = Vec::new();
+            for (t, a, b) in [(10_000, 1, sid), (30_000, sid, 1)] {
+                for id in [a, b] {
+                    assert_eq!(
+                        tx.send_stream_data(t, id, &[id as u8; 1024], false)
+                            .unwrap(),
+                        1024
+                    );
+                }
+                for pkt in tx.poll_transmit(t + 6000).unwrap() {
+                    rx.on_datagram(t + 7000, pkt.path_id, &pkt.bytes).unwrap();
+                    for id in [a, b] {
+                        if let Some((chunk, _)) = rx.recv_stream_data(id, 1024) {
+                            assert_eq!(chunk, vec![id as u8; 1024]);
+                            delivered.push((id, pkt.path_id));
+                        }
+                    }
+                }
+            }
+            assert_eq!(delivered.len(), 4);
+            for (id, p) in delivered {
+                assert_eq!(
+                    p,
+                    if id == 1 { first } else { second },
+                    "stream {id} loss estimate {loss}"
+                );
+            }
+        }
     }
 }

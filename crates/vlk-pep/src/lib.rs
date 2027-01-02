@@ -114,8 +114,8 @@ impl Default for PepConfig {
         Self {
             mtu: 1500,
             max_tcp_flows: 256,
-            socket_rx_window_bytes: 131_072,
-            socket_tx_window_bytes: 262_144,
+            socket_rx_window_bytes: 524_288,
+            socket_tx_window_bytes: 524_288,
         }
     }
 }
@@ -344,7 +344,7 @@ impl SplitTcpProxy {
                 }
             }
         } else {
-            let mut scratch = [0u8; 4096];
+            let mut scratch = vec![0u8; 32_768];
             let stream_ids: Vec<u32> = self.flows.keys().copied().collect();
             for stream_id in stream_ids {
                 if session.is_backpressured() {
@@ -427,7 +427,7 @@ impl SplitTcpProxy {
         let _ = self.iface.poll(ts, &mut self.device, &mut self.sockets);
         // Drain up to 64 TCP segments per scheduler tick so high-BDP bursts empty
         // `smoltcp` send buffers immediately instead of capping throughput to 1-2 MSS/tick.
-        for _ in 0..64 {
+        for _ in 0..256 {
             let before = self.device.tx_to_tun.len();
             let _ = self
                 .iface

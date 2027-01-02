@@ -94,19 +94,28 @@ pub fn simd_xor_accumulate(dst: &mut [u8], src: &[u8]) {
 
 struct ClosedTxBlock {
     block_id: u32,
+    origin_path_id: u8,
     originals: Vec<BufHandle>,
     padded_shard_len: usize,
     emitted_rs_m: usize,
 }
 
-/// Hybrid Adaptive FEC + Parity-ARQ encoder holding zero-copy `BufHandle` references.
+#[derive(Default)]
+struct PendingPathBucket {
+    reserved_block_id: Option<u32>,
+    pending: Vec<BufHandle>,
+    first_queued_us: Option<u64>,
+}
+
+/// Hybrid Adaptive FEC + Parity-ARQ encoder holding zero-copy `BufHandle` references
+/// with independent per-path pending accumulators (`per_path_pending`) so interleaved
+/// `FlowBalanced` / `AdaptiveStriping` streams never cross-contaminate relay bindings or fragment into `K = 1` blocks.
 pub struct AdaptiveFecEncoder {
     cfg: FecConfig,
     pool: PacketPool,
     quota: Option<Arc<SessionQuota>>,
     next_block_id: u32,
-    pending: Vec<BufHandle>,
-    first_queued_us: Option<u64>,
+    per_path_pending: [PendingPathBucket; 8],
     effective_loss: f64,
     queue_inflated_by_congestion: bool,
     history: VecDeque<ClosedTxBlock>,
@@ -126,8 +135,7 @@ impl AdaptiveFecEncoder {
             pool,
             quota,
             next_block_id: 1,
-            pending: Vec::with_capacity(64),
-            first_queued_us: None,
+            per_path_pending: std::array::from_fn(|_| PendingPathBucket::default()),
             effective_loss: 0.05,
             queue_inflated_by_congestion: false,
             history: VecDeque::with_capacity(64),
@@ -205,38 +213,104 @@ impl AdaptiveFecEncoder {
         raw_m.clamp(1, max_m.max(1)).min(CANONICAL_CODEC_M)
     }
 
-    pub fn push_payload(&mut self, now_us: u64, payload: &[u8]) -> Result<Vec<Frame>, FecError> {
-        let handle = self.pool.alloc_from_slice(payload, self.quota.as_ref())?;
-        if self.pending.is_empty() {
-            self.first_queued_us = Some(now_us);
-        }
-        self.pending.push(handle);
+    /// Reserves (or returns the already-reserved) global `block_id` for `path_id`'s open FEC accumulator.
+    #[inline]
+    pub fn pending_or_next_block_id_for_path(&mut self, path_id: u8) -> u32 {
+        let idx = (path_id as usize) & 7;
+        let next_ref = &mut self.next_block_id;
+        *self.per_path_pending[idx]
+            .reserved_block_id
+            .get_or_insert_with(|| {
+                let bid = *next_ref;
+                *next_ref = next_ref.wrapping_add(1).max(1);
+                bid
+            })
+    }
 
-        if self.pending.len() >= self.cfg.max_k {
-            self.flush(now_us)
+    /// Appends a systematic shard into `path_id`'s dedicated accumulator without mixing streams
+    /// pinned to different relays (`FlowBalanced`) or forcing `K = 1` flushes on path alternation.
+    pub fn push_payload_for_path(
+        &mut self,
+        now_us: u64,
+        path_id: u8,
+        payload: &[u8],
+    ) -> Result<Vec<Frame>, FecError> {
+        let _ = self.pending_or_next_block_id_for_path(path_id);
+        let handle = self.pool.alloc_from_slice(payload, self.quota.as_ref())?;
+        let idx = (path_id as usize) & 7;
+        let bucket = &mut self.per_path_pending[idx];
+        if bucket.pending.is_empty() {
+            bucket.first_queued_us = Some(now_us);
+        }
+        bucket.pending.push(handle);
+
+        if bucket.pending.len() >= self.cfg.max_k {
+            self.flush_path(now_us, path_id)
         } else {
             Ok(Vec::new())
         }
     }
 
-    pub fn poll_deadline(&mut self, now_us: u64) -> Result<Vec<Frame>, FecError> {
-        if let Some(t0) = self.first_queued_us {
-            if now_us.saturating_sub(t0) >= self.cfg.flush_deadline_us {
-                return self.flush(now_us);
-            }
-        }
-        Ok(Vec::new())
+    pub fn push_payload(&mut self, now_us: u64, payload: &[u8]) -> Result<Vec<Frame>, FecError> {
+        self.push_payload_for_path(now_us, 0, payload)
     }
 
-    pub fn flush(&mut self, _now_us: u64) -> Result<Vec<Frame>, FecError> {
-        if self.pending.is_empty() {
+    /// Polls `flush_deadline_us` independently across all 8 path accumulators, returning `(path_id, frames)` pairs.
+    pub fn poll_deadline_per_path(
+        &mut self,
+        now_us: u64,
+    ) -> Result<Vec<(u8, Vec<Frame>)>, FecError> {
+        let deadline = self.cfg.flush_deadline_us;
+        let mut ready = Vec::new();
+        for pid in 0..8u8 {
+            if let Some(t0) = self.per_path_pending[pid as usize].first_queued_us {
+                if now_us.saturating_sub(t0) >= deadline {
+                    let frames = self.flush_path(now_us, pid)?;
+                    if !frames.is_empty() {
+                        ready.push((pid, frames));
+                    }
+                }
+            }
+        }
+        Ok(ready)
+    }
+
+    pub fn poll_deadline(&mut self, now_us: u64) -> Result<Vec<Frame>, FecError> {
+        let mut flat = Vec::new();
+        for (_, frames) in self.poll_deadline_per_path(now_us)? {
+            flat.extend(frames);
+        }
+        Ok(flat)
+    }
+
+    pub fn flush(&mut self, now_us: u64) -> Result<Vec<Frame>, FecError> {
+        let mut flat = Vec::new();
+        for pid in 0..8u8 {
+            if !self.per_path_pending[pid as usize].pending.is_empty() {
+                flat.extend(self.flush_path(now_us, pid)?);
+            }
+        }
+        Ok(flat)
+    }
+
+    /// Flushes `path_id`'s pending accumulator into a self-contained `FecShard` block (`K` systematic + `M` parity).
+    pub fn flush_path(&mut self, _now_us: u64, path_id: u8) -> Result<Vec<Frame>, FecError> {
+        let idx = (path_id as usize) & 7;
+        if self.per_path_pending[idx].pending.is_empty() {
+            self.per_path_pending[idx].reserved_block_id = None;
+            self.per_path_pending[idx].first_queued_us = None;
             return Ok(Vec::new());
         }
-        let originals = std::mem::take(&mut self.pending);
-        self.first_queued_us = None;
-
-        let block_id = self.next_block_id;
-        self.next_block_id = self.next_block_id.wrapping_add(1);
+        let originals = std::mem::take(&mut self.per_path_pending[idx].pending);
+        self.per_path_pending[idx].first_queued_us = None;
+        let block_id = self.per_path_pending[idx]
+            .reserved_block_id
+            .take()
+            .unwrap_or_else(|| {
+                let bid = self.next_block_id;
+                self.next_block_id = self.next_block_id.wrapping_add(1).max(1);
+                bid
+            });
 
         let k = originals.len();
         let m = self.compute_parity_m(k);
@@ -352,6 +426,7 @@ impl AdaptiveFecEncoder {
         }
         self.history.push_back(ClosedTxBlock {
             block_id,
+            origin_path_id: idx as u8,
             originals,
             padded_shard_len: padded_len,
             emitted_rs_m,
@@ -359,6 +434,14 @@ impl AdaptiveFecEncoder {
         self.trim_history_for_quota();
 
         Ok(out)
+    }
+
+    #[inline]
+    pub fn block_origin_path(&self, block_id: u32) -> Option<u8> {
+        self.history
+            .iter()
+            .find(|b| b.block_id == block_id)
+            .map(|b| b.origin_path_id)
     }
 
     pub fn generate_repair_shards(
@@ -475,43 +558,51 @@ impl AdaptiveFecEncoder {
     }
 
     /// Releases `PacketPool` / `SessionQuota` buffers for all historical FEC blocks strictly older
-    /// than `min_keep_block_id` once acknowledged as completed by the peer's `StreamSync`.
+    /// than `min_keep_block_id` once acknowledged as completed by the peer's `StreamSync`
+    /// (order-independent across concurrent per-path FEC accumulators).
     pub fn prune_blocks_before(&mut self, min_keep_block_id: u32) {
         if min_keep_block_id <= 1 {
             return;
         }
-        while let Some(front) = self.history.front() {
-            if front.block_id < min_keep_block_id {
-                self.history.pop_front();
-            } else {
-                break;
-            }
-        }
+        self.history.retain(|b| b.block_id >= min_keep_block_id);
     }
 
-    /// Returns the `block_id` that any currently pending (or next pushed) shard belongs to.
+    /// Returns the `block_id` that the next freshly allocated block will use.
     #[inline]
     pub fn current_pending_or_next_block_id(&self) -> u32 {
         self.next_block_id
     }
 
     /// Returns the oldest `block_id` still retained in `history` for `Parity-ARQ` repair
-    /// (or `self.next_block_id` when `history` is empty).
+    /// (or the minimum currently open per-path `reserved_block_id` / `self.next_block_id` when `history` is empty).
     #[inline]
     pub fn oldest_retained_block_id(&self) -> u32 {
-        self.history
-            .front()
-            .map_or(self.next_block_id, |b| b.block_id)
+        let hist_min = self.history.iter().map(|b| b.block_id).min();
+        let pend_min = self
+            .per_path_pending
+            .iter()
+            .filter_map(|p| p.reserved_block_id)
+            .min();
+        match (hist_min, pend_min) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => self.next_block_id,
+        }
     }
 
-    /// Returns the most recently emitted `block_id` (`0` if none emitted yet) for QUIC-style Tail-PTO notification.
+    /// Returns the most recently allocated `block_id` (`0` if none allocated yet).
     #[inline]
     pub fn latest_emitted_block_id(&self) -> u32 {
         self.next_block_id.saturating_sub(1)
     }
 
     pub fn clear_history(&mut self) {
-        self.pending.clear();
+        for b in &mut self.per_path_pending {
+            b.pending.clear();
+            b.reserved_block_id = None;
+            b.first_queued_us = None;
+        }
         self.history.clear();
     }
 }
@@ -1391,6 +1482,85 @@ mod tests {
         assert_eq!(delivered.len(), 20);
         assert_eq!(rx.total_parity_recovered, 2);
         assert!(rx.total_duplicates_suppressed >= 15);
+    }
+
+    #[test]
+    fn per_path_pending_isolates_interleaved_routes_without_k1_fragmentation() {
+        let pool = PacketPool::new(256);
+        let cfg = FecConfig {
+            max_k: 4,
+            flush_deadline_us: 3_000,
+            ..FecConfig::default()
+        };
+        let mut enc = AdaptiveFecEncoder::new(cfg.clone(), pool, None);
+        enc.reset_loss_estimate(0.05);
+        let mut dec = AdaptiveFecDecoder::new(cfg);
+
+        // Interleave 4 shards on Path 1 and 4 shards on Path 0 (`1, 0, 1, 0, ...`):
+        // neither path should prematurely flush at K=1; each must emit a full K=4 block on its own path!
+        let mut p1_frames = Vec::new();
+        let mut p0_frames = Vec::new();
+        for step in 0..4u8 {
+            let f1 = enc
+                .push_payload_for_path(10_000 + u64::from(step) * 100, 1, &[0xA0 + step; 512])
+                .unwrap();
+            let f0 = enc
+                .push_payload_for_path(10_050 + u64::from(step) * 100, 0, &[0xB0 + step; 512])
+                .unwrap();
+            if step < 3 {
+                assert!(f1.is_empty(), "Path 1 flushed prematurely at step {step}");
+                assert!(f0.is_empty(), "Path 0 flushed prematurely at step {step}");
+            } else {
+                p1_frames = f1;
+                p0_frames = f0;
+            }
+        }
+        assert!(p1_frames.len() >= 5, "Path 1 must emit full K=4 + parity");
+        assert!(p0_frames.len() >= 5, "Path 0 must emit full K=4 + parity");
+
+        // Drop 1 systematic shard on EACH path and verify 100% independent FEC recovery!
+        let mut recovered = Vec::new();
+        for (i, fr) in p1_frames.into_iter().enumerate() {
+            if i == 1 {
+                continue;
+            }
+            if let Frame::FecShard {
+                block_id,
+                k,
+                m,
+                shard_idx,
+                orig_len,
+                shard_data,
+            } = fr
+            {
+                assert_eq!(k, 4);
+                recovered.extend(
+                    dec.on_shard(20_000, block_id, k, m, shard_idx, orig_len, shard_data)
+                        .unwrap(),
+                );
+            }
+        }
+        for (i, fr) in p0_frames.into_iter().enumerate() {
+            if i == 2 {
+                continue;
+            }
+            if let Frame::FecShard {
+                block_id,
+                k,
+                m,
+                shard_idx,
+                orig_len,
+                shard_data,
+            } = fr
+            {
+                assert_eq!(k, 4);
+                recovered.extend(
+                    dec.on_shard(20_500, block_id, k, m, shard_idx, orig_len, shard_data)
+                        .unwrap(),
+                );
+            }
+        }
+        assert_eq!(recovered.len(), 8);
     }
 
     #[test]

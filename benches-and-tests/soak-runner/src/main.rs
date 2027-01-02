@@ -1,4 +1,4 @@
-//! **Волок (`volok v0.5.1`) — 32-Gate Automated Network, Embedded OpenWrt Router BDP / FEC-Eviction / Multi-Core Sharding, RFC 9001 / STUN / TLV Wire Framing, Competitive UDP Gaming, Mobile Radio & `tsubasa` Parity Stress Lab**
+//! **Волок (`volok v0.5.2`) — 36-Gate Automated Network, Embedded OpenWrt Router BDP / FEC-Eviction / Multi-Core Sharding, RFC 9001 / STUN / TLV Wire Framing, Competitive UDP Gaming, Mobile Radio & `tsubasa` Parity Stress Lab**
 //! Engineered by [Routuber.org](https://routuber.org) under Apache-2.0.
 
 use aes::cipher::BlockEncrypt;
@@ -57,7 +57,7 @@ use vlk_wire::{
 #[command(
     name = "volok-soak-runner",
     version,
-    about = "Волок (Volok v0.5.1) 32-Gate Network, Embedded Router BDP/Eviction/Sharding, Wire-Framing & UDP Gaming Suite — Routuber.org"
+    about = "Волок (Volok v0.5.2) 36-Gate Network, Embedded Router BDP/Eviction/Sharding, Wire-Framing & UDP Gaming Suite — Routuber.org"
 )]
 struct Args {
     #[arg(long, default_value_t = true)]
@@ -360,6 +360,60 @@ struct IdleWireDisciplineEntropyAndLiveDaemonsReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct ClosedWindowOutageReopenReport {
+    pub transfer_bytes: usize,
+    pub pause_sec: f64,
+    pub outage_gaps_ms: [u64; 4],
+    pub completed_outage_runs: usize,
+    pub session_rwnd_outage_recovered: bool,
+    pub post_reopen_idle_pkt_per_sec: f64,
+    pub post_reopen_inflight_zero: bool,
+    pub all_sha256_verified: bool,
+    pub leaked_slots: usize,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FastTierBlackholeAndSkewLossReport {
+    pub outage_phases_tested: usize,
+    pub outage_phases_completed: usize,
+    pub outage_05s_mbps: f64,
+    pub outage_12s_with_recovery_mbps: f64,
+    pub fast_tier_recovered_after_heal: bool,
+    pub skew_loss_05pct_mbps: f64,
+    pub skew_loss_10pct_mbps: f64,
+    pub all_sha256_verified: bool,
+    pub leaked_slots: usize,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FlowBalancedPerPathFecIsolationReport {
+    pub interleaved_streams: usize,
+    pub cross_path_route_violations: usize,
+    pub avg_fec_block_k: f64,
+    pub wire_multiplier_at_5pct: f64,
+    pub mid_block_relay_kill_recovered: bool,
+    pub all_sha256_verified: bool,
+    pub leaked_slots: usize,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HighBdp300PlusEttAndLiveUploadReport {
+    pub equal_rtt_80m_15m_combined_mbps: f64,
+    pub equal_rtt_path0_to_path1_ratio: f64,
+    pub wan_60ms_500m_single_stream_mbps: f64,
+    pub live_6proc_50mb_download_mbps: f64,
+    pub live_6proc_20mb_tproxy_upload_mbps: f64,
+    pub live_metrics_rx_queue_drops: u64,
+    pub live_metrics_relay_auth_failures: u64,
+    pub all_sha256_verified: bool,
+    pub leaked_slots: usize,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct FullSuiteReport {
     pub project: String,
     pub author: String,
@@ -403,6 +457,10 @@ struct FullSuiteReport {
     pub gate30_multi_paused_20mb_and_lost_window: MultiPausedWarmupAndWindowLossReport,
     pub gate31_relay_gmac_v2_and_flow_binding: RelayGmacSecurityAndFlowBindingReport,
     pub gate32_idle_chatter_entropy_and_live_6proc: IdleWireDisciplineEntropyAndLiveDaemonsReport,
+    pub gate33_closed_window_reverse_outage_reopen: ClosedWindowOutageReopenReport,
+    pub gate34_unidir_fast_blackhole_and_skew_loss: FastTierBlackholeAndSkewLossReport,
+    pub gate35_flow_balanced_per_path_fec_isolation: FlowBalancedPerPathFecIsolationReport,
+    pub gate36_high_bdp_300plus_ett_and_live_upload: HighBdp300PlusEttAndLiveUploadReport,
     pub all_gates_passed: bool,
 }
 
@@ -493,9 +551,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Gate 32: IdleTX={:.2} pkt/s, PostIdle16M={:.1} Mbps (InFlightZero={}), HonestDelivered={}, EntropyCIDs={}/{}, Sizes={}, Mod16Viol={}, Live6Proc8MB={}, Live128KB={:.1} ms, passed={}", r.client_idle_tx_pkt_per_sec, r.post_idle_16mib_mbps, r.post_idle_inflight_settled_zero, r.fec_delivered_bytes_honest, r.unique_cid_pairs, r.launches_tested, r.distinct_initial_sizes, r.mod16_violations, r.live_6proc_halfclose_8mb_sha256_ok, r.live_6proc_paused_128kb_ms, r.passed);
                 assert!(r.passed, "Gate 32 failed");
             }
+            33 => {
+                let r = run_gate33_closed_window_reverse_outage_reopen_and_idle_silence()?;
+                println!("Gate 33: Outages={}/4 ([600,1500,3000,10000] ms), SessionRwndRec={}, PostIdle={:.2} pkt/s, InFlightZero={}, SHA={}, passed={}", r.completed_outage_runs, r.session_rwnd_outage_recovered, r.post_reopen_idle_pkt_per_sec, r.post_reopen_inflight_zero, r.all_sha256_verified, r.passed);
+                assert!(r.passed, "Gate 33 failed");
+            }
+            34 => {
+                let r = run_gate34_post_merge_tbf_fast_tier_blackhole_and_skew_random_loss()?;
+                println!("Gate 34: Outages={}/{}, AT0.5={:.1}M, AT1.2+Heal={:.1}M (Healed={}), Loss0.5%={:.1}M, Loss1.0%={:.1}M, SHA={}, passed={}", r.outage_phases_completed, r.outage_phases_tested, r.outage_05s_mbps, r.outage_12s_with_recovery_mbps, r.fast_tier_recovered_after_heal, r.skew_loss_05pct_mbps, r.skew_loss_10pct_mbps, r.all_sha256_verified, r.passed);
+                assert!(r.passed, "Gate 34 failed");
+            }
+            35 => {
+                let r = run_gate35_flow_balanced_per_path_fec_isolation_and_midblock_kill()?;
+                println!("Gate 35: Streams={}, RouteViolations={}, AvgK={:.1}, Wire@5%={:.3}x, MidBlockKillRec={}, SHA={}, passed={}", r.interleaved_streams, r.cross_path_route_violations, r.avg_fec_block_k, r.wire_multiplier_at_5pct, r.mid_block_relay_kill_recovered, r.all_sha256_verified, r.passed);
+                assert!(r.passed, "Gate 35 failed");
+            }
+            36 => {
+                let r = run_gate36_high_bdp_300plus_equal_rtt_ett_and_live_tproxy_upload()?;
+                println!("Gate 36: EqualRTT(80+15M)={:.1}M (ratio={:.2}x), WAN60ms@500M={:.1}M, Live50MDown={:.1}M, Live20MUp={:.1}M, RxDrops={}, AuthFails={}, SHA={}, passed={}", r.equal_rtt_80m_15m_combined_mbps, r.equal_rtt_path0_to_path1_ratio, r.wan_60ms_500m_single_stream_mbps, r.live_6proc_50mb_download_mbps, r.live_6proc_20mb_tproxy_upload_mbps, r.live_metrics_rx_queue_drops, r.live_metrics_relay_auth_failures, r.all_sha256_verified, r.passed);
+                assert!(r.passed, "Gate 36 failed");
+            }
             _ => {
                 return Err(format!(
-                    "Unsupported --only-gate {only} (use 21, 25..32 or omit for --all)"
+                    "Unsupported --only-gate {only} (use 21, 25..36 or omit for --all)"
                 )
                 .into())
             }
@@ -505,14 +583,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("==================================================================================");
     println!(
-        "  ВОЛОК (VOLOK v0.5.1) — 32-Gate Embedded Router BDP, FEC-Eviction, Sharding & Gaming Lab (Routuber.org)"
+        "  ВОЛОК (VOLOK v0.5.2) — 36-Gate Embedded Router BDP, FEC-Eviction, Sharding & Gaming Lab (Routuber.org)"
     );
     println!("  Apache-2.0 | 24-SNI + STUN/DTLS + TLV CPS | 0.00ms GamingFastLane | IPv4/v6 PEP");
     println!(
         "==================================================================================\n"
     );
 
-    println!("[1/20] Running Network, stateful middlebox 16KB Freeze, UDP Gaming Arena & Tsubasa Matrix (Gates 1..4, 9..14, 16..18)...");
+    println!("[1/24] Running Network, stateful middlebox 16KB Freeze, UDP Gaming Arena & Tsubasa Matrix (Gates 1..4, 9..14, 16..18)...");
     let t2 = run_tier2_matrix();
     let g1_ok = t2.burst_15.goodput_mbps >= 65.0
         && t2.burst_15.wire_multiplier <= 1.45
@@ -640,28 +718,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g18_ok { "PASS" } else { "FAIL" }
     );
 
-    println!("[2/20] Running Gate 5: 256 MB Memory Wall + Priority DRR (3,200 Streams + 101st SSH Client)...");
+    println!("[2/24] Running Gate 5: 256 MB Memory Wall + Priority DRR (3,200 Streams + 101st SSH Client)...");
     let g5 = run_gate5_memory_wall_3200_streams()?;
     println!(
         "  Gate 5  (3,200 Streams / DRR Priority): Peak RSS = {:.2} MB (<=230 MB), 101st SSH p50/p99 = {:.2}/{:.2} ms, Leaks = {} [{}]\n",
         g5.peak_rss_mb, g5.interactive_101st_p50_ms, g5.interactive_101st_p99_ms, g5.leaked_slots, if g5.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[3/20] Running Gate 6: Real Linux SIGSTOP (350 ms) / SIGCONT Live UDP CPU-Starvation Test...");
+    println!("[3/24] Running Gate 6: Real Linux SIGSTOP (350 ms) / SIGCONT Live UDP CPU-Starvation Test...");
     let g6 = run_gate6_real_sigstop_udp_starvation()?;
     println!(
         "  Gate 6  (3x 350ms SIGSTOP Live UDP)   : False Blackholes = {} (==0), SafeMTU = {} B, Recovery = {:.1} ms [{}]\n",
         g6.false_blackhole_triggers, g6.converged_max_udp_payload, g6.bbr_recovery_time_ms, if g6.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[4/20] Running Gate 7: Epoch Key/CID Rotation + Live UDP Port Migration Soak (0..35% Loss)...");
+    println!("[4/24] Running Gate 7: Epoch Key/CID Rotation + Live UDP Port Migration Soak (0..35% Loss)...");
     let g7 = run_gate7_rekey_and_port_migration_soak()?;
     println!(
         "  Gate 7  (7+ Rekeys + 6 Port Rebinds)  : Delivered = {} KB, RSS Delta = {:+.2} MB, Leaks = {} [{}]\n",
         g7.delivered_bytes / 1024, g7.rss_delta_mb, g7.leaked_slots, if g7.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[5/20] Running Gate 8: Zero-Alloc Single-Core AEAD + Hybrid SIMD-XOR / Leopard-RS + CPU s/GB...");
+    println!("[5/24] Running Gate 8: Zero-Alloc Single-Core AEAD + Hybrid SIMD-XOR / Leopard-RS + CPU s/GB...");
     let g8 = run_gate8_single_core_throughput()?;
     println!(
         "  Gate 8  (1-Core {} on {}): TX = {:.2} Gbps, RX(0%) = {:.2} Gbps ({:.2} s/GB), RX+XOR = {:.2} Gbps ({:.2} s/GB), RX+RS = {:.2} Gbps ({:.2} s/GB) [{}]\n",
@@ -677,7 +755,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g8.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[6/20] Running Gate 15: Wire-Framing RFC 9001, STUN/DTLS, TLV CPS, TCP/443 Fallback, 100k Fuzz & 10k Cookie DDoS...");
+    println!("[6/24] Running Gate 15: Wire-Framing RFC 9001, STUN/DTLS, TLV CPS, TCP/443 Fallback, 100k Fuzz & 10k Cookie DDoS...");
     let g15 = run_gate15_wire_integrity_fuzz_and_cookie_ddos()?;
     println!(
         "  Gate 15 (Wire-Framing + STUN/CPS + DDoS)  : RFC9001={}, STUN-CRC32={}, CPS={}, TCP443={}, ProbeReplies={}/{}, DDoS={}/{} in {:.1} ms [{}]\n",
@@ -693,7 +771,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g15.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[7/20] Running Gate 19: Zero-Drop Multi-Relay Cascade Fan-In + 2-Hop Chain + Relay Kill + Live Hot-Swap...");
+    println!("[7/24] Running Gate 19: Zero-Drop Multi-Relay Cascade Fan-In + 2-Hop Chain + Relay Kill + Live Hot-Swap...");
     let g19 = run_gate19_multi_relay_zero_drop_cascade_mesh()?;
     println!(
         "  Gate 19 (Zero-Drop Multi-Relay Mesh)  : Relays={}, Rehandshakes={}, Stream={}/{} KB, Gaming={:.2}% (CS2 {}/{}), MidChainFO={}, ProbesBlocked={}/{} (ExitLeak={}) [{}]\n",
@@ -711,7 +789,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g19.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[8/20] Running Gate 20: 256-Bit PQ-PSK (0-Byte Bloat) + Asymmetric Dead-Downlink Relay Isolation...");
+    println!("[8/24] Running Gate 20: 256-Bit PQ-PSK (0-Byte Bloat) + Asymmetric Dead-Downlink Relay Isolation...");
     let g20 = run_gate20_pq_psk_and_asymmetric_downlink_isolation()?;
     println!(
         "  Gate 20 (PQ-PSK + Dead-Downlink Guard): PQWireBloat=+{} B, WrongPSKBlocked={}, DeadDownlinkIsolated={}, CrossRelay1+1={}, Delivered={} KB [{}]\n",
@@ -723,7 +801,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g20.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[9/20] Running Gate 21: Embedded Router 192KB UDP Buffer + 4-Relay Skew + Dynamic Scale-Up (>180 Mbps)...");
+    println!("[9/24] Running Gate 21: Embedded Router 192KB UDP Buffer + 4-Relay Skew + Dynamic Scale-Up (>180 Mbps)...");
     let g21 = run_gate21_embedded_router_bdp_and_dynamic_scaleup()?;
     println!(
         "  Gate 21 (Router 192KB + Scale-Up)     : Router = {:.2} Mbps (PeakQ={} KB, Drops={}), ScaleUp = {:.1} Mbps, SHA256={} [{}]\n",
@@ -735,7 +813,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g21.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[10/20] Running Gate 22: 4MB Immediate Burst + Catastrophic FEC Eviction (hist=8) + Out-of-Order FIN + Replay8192...");
+    println!("[10/24] Running Gate 22: 4MB Immediate Burst + Catastrophic FEC Eviction (hist=8) + Out-of-Order FIN + Replay8192...");
     let g22 = run_gate22_catastrophic_fec_eviction_ooo_fin_and_replay8192()?;
     println!(
         "  Gate 22 (4MB Eviction + OOO-FIN + PN) : Delivered = {}/{} KB, Blackholes={}, GapRetx={}, ReplayErr={}, SHA256={} [{}]\n",
@@ -748,7 +826,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g22.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[11/20] Running Gate 23: 4-Relay 55ms Skew (0‰ False Loss / 0 RS) + SplitTcpProxy 64-Seg (>135M) + RX_ARENA...");
+    println!("[11/24] Running Gate 23: 4-Relay 55ms Skew (0‰ False Loss / 0 RS) + SplitTcpProxy 64-Seg (>135M) + RX_ARENA...");
     let g23 = run_gate23_relay_skew_split_tcp_and_rx_arena()?;
     println!(
         "  Gate 23 (55ms Skew + PEP + RX_ARENA)  : FalseLoss={}‰, UnneededRS={}, SplitTCP={:.1} Mbps, Idle4k={:.2} ms, 1CoreE2E={:.0} Mbps [{}]\n",
@@ -760,7 +838,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g23.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[12/20] Running Gate 24: Multi-Core CID-Sharded Server + Lossless Bidirectional Uplink/Downlink Backpressure...");
+    println!("[12/24] Running Gate 24: Multi-Core CID-Sharded Server + Lossless Bidirectional Uplink/Downlink Backpressure...");
     let g24 = run_gate24_multicore_sharded_server_and_bidir_backpressure()?;
     println!(
         "  Gate 24 (Multi-Core Shards + Bidir BP): Shards={}, Slow={} KB, FastDown/Up={}/{} KB ({:.1} Mbps), Gaming={}/{}, SHA256={} [{}]\n",
@@ -775,7 +853,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g24.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[13/20] Running Gate 25: 50 MiB 30/60ms Relay Skew (0 False Repairs, <1.07x Wire, >=74 Mbps AdaptiveStriping/SingleBestPath)...");
+    println!("[13/24] Running Gate 25: 50 MiB 30/60ms Relay Skew (0 False Repairs, <1.07x Wire, >=74 Mbps AdaptiveStriping/SingleBestPath)...");
     let g25 = run_gate25_smart_multipath_50mb_skew_zero_false_repairs()?;
     println!(
         "  Gate 25 (50MiB 30/60ms SmartMultipath): Adaptive={:.1} Mbps, SingleBest={:.1} Mbps, Wire={:.3}x, FalseRepairs={}, FlowRelays={} [{}]\n",
@@ -787,7 +865,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g25.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[14/20] Running Gate 26: 32 MiB 12s Paused Stream (<=2.4 MiB RAM Cap) + Concurrent 128 KiB Web Page (<95 ms)...");
+    println!("[14/24] Running Gate 26: 32 MiB 12s Paused Stream (<=2.4 MiB RAM Cap) + Concurrent 128 KiB Web Page (<95 ms)...");
     let g26 = run_gate26_paused_32mb_memory_cap_and_concurrent_128kb_page()?;
     println!(
         "  Gate 26 (32MiB 12s Pause + 128KiB Web): PeakBuf={:.2} MiB (<=2.40), ActivePage={:.1} ms, PausedPage={:.1} ms, Resumed32MB={} [{}]\n",
@@ -798,7 +876,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g26.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[15/20] Running Gate 27: QUIC RFC 9002 AckRanges Pinpoint SACK (0 FEC Blocks) + RFC 4543 AES-128-GMAC vs BLAKE2s...");
+    println!("[15/24] Running Gate 27: QUIC RFC 9002 AckRanges Pinpoint SACK (0 FEC Blocks) + RFC 4543 AES-128-GMAC vs BLAKE2s...");
     let g27 = run_gate27_ack_ranges_pinpoint_sack_and_aes_gmac_relay()?;
     println!(
         "  Gate 27 (AckRanges SACK + AES-GMAC)   : DirectPkts={}, FECRepairs={}, AckRanges={}, SACKRetx={}, BLAKE2s={:.0}M -> GMAC={:.0}M ({:.2}x) [{}]\n",
@@ -812,7 +890,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g27.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[16/20] Running Gate 28: Native Linux/OpenWrt Kernel TCP Transparent Socket Proxy (8 MiB + Concurrent 128 KiB)...");
+    println!("[16/24] Running Gate 28: Native Linux/OpenWrt Kernel TCP Transparent Socket Proxy (8 MiB + Concurrent 128 KiB)...");
     let g28 = run_gate28_native_linux_kernel_tcp_transparent_proxy()?;
     println!(
         "  Gate 28 (Native Kernel TCP TPROXY)    : Goodput={:.1} Mbps, Page128KB={:.1} ms, TPROXYRules={}, BulkSHA={}, PageSHA={} [{}]\n",
@@ -824,7 +902,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g28.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[17/20] Running Gate 29: Cold-Start 5% FEC + Finite 100Mbps TBF (64KB Burst / 1MB Tail-Drop) + Asym/Sym 30/60ms 4-Relay Skew...");
+    println!("[17/24] Running Gate 29: Cold-Start 5% FEC + Finite 100Mbps TBF (64KB Burst / 1MB Tail-Drop) + Asym/Sym 30/60ms 4-Relay Skew...");
     let g29 = run_gate29_cold_start_tbf_tail_drop_and_4relay_skew_boundary()?;
     println!(
         "  Gate 29 (Cold-Start TBF + Asym/Sym)   : AsymAdapt={:.1}M (drops={}), FlowBal={:.1}M (drops={}), SingleBest={:.1}M, SymAdapt={:.1}M, Failover={} [{}]\n",
@@ -838,7 +916,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g29.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[18/20] Running Gate 30: 3x Simultaneously Paused Streams (20 MiB Warm-Up -> 12s Freeze) + 3x Dropped StreamWindow Zero-Window Boundary...");
+    println!("[18/24] Running Gate 30: 3x Simultaneously Paused Streams (20 MiB Warm-Up -> 12s Freeze) + 3x Dropped StreamWindow Zero-Window Boundary...");
     let g30 = run_gate30_multi_paused_streams_20mb_warmup_and_lost_window_boundary()?;
     println!(
         "  Gate 30 (20MiB 3xPause + LostWindow)  : TriplePeak={:.2} MiB, Page128KB={:.1} ms, TripleSHA={}, LostWinRecover={} (3 drops) [{}]\n",
@@ -849,7 +927,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g30.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[19/20] Running Gate 31: RelayEnvelope v2 (96-Context Uniqueness, Reflection, Cross-Rotation OOO) + FlowBalanced RTT-Drift (0/16 Churn)...");
+    println!("[19/24] Running Gate 31: RelayEnvelope v2 (96-Context Uniqueness, Reflection, Cross-Rotation OOO) + FlowBalanced RTT-Drift (0/16 Churn)...");
     let g31 = run_gate31_relay_gmac_v2_rotation_reflection_and_flow_binding_boundary()?;
     println!(
         "  Gate 31 (RelayGMACv2 + FlowPinning)   : Contexts={}/{}, Rotations={}, CrossRotOOO={}, DriftSwitches={}/16, FailoverMigrated={} [{}]\n",
@@ -862,7 +940,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g31.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[20/20] Running Gate 32: 10s Idle Wire Chatter (<=4 pkt/s) + Post-Idle 16MiB + 24-Launch CSPRNG Entropy + Live 6-Process OS TPROXY...");
+    println!("[20/24] Running Gate 32: 10s Idle Wire Chatter (<=4 pkt/s) + Post-Idle 16MiB + 24-Launch CSPRNG Entropy + Live 6-Process OS TPROXY...");
     let g32 = run_gate32_idle_chatter_fec_accounting_entropy_and_live_6proc_tproxy()?;
     println!(
         "  Gate 32 (Idle<=4pps + CSPRNG + 6-Proc): IdleTX={:.2} pkt/s, PostIdle={:.1}M, CIDs={}/{}, Sizes={}, Live6Proc8MB={} (128KB={:.1}ms) [{}]\n",
@@ -874,6 +952,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         g32.live_6proc_halfclose_8mb_sha256_ok,
         g32.live_6proc_paused_128kb_ms,
         if g32.passed { "PASS" } else { "FAIL" }
+    );
+
+    println!("[21/24] Running Gate 33: RFC 9000 §4.1-4.2 Closed-Window Reopen (32MB 5s Pause + 0.6s/1.5s/3s/10s c2s Outage + Post-Reopen Silence)...");
+    let g33 = run_gate33_closed_window_reverse_outage_reopen_and_idle_silence()?;
+    println!(
+        "  Gate 33 (Closed-Window 0.6..10s Reopen): Outages={}/4, SessionRwndRec={}, PostIdle={:.2} pkt/s, InFlightZero={}, SHA256={} [{}]\n",
+        g33.completed_outage_runs,
+        g33.session_rwnd_outage_recovered,
+        g33.post_reopen_idle_pkt_per_sec,
+        g33.post_reopen_inflight_zero,
+        g33.all_sha256_verified,
+        if g33.passed { "PASS" } else { "FAIL" }
+    );
+
+    println!("[22/24] Running Gate 34: Post-Merge 100M TBF 100% Unidirectional Fast-Tier Blackhole (5 Phases + Heal) + 0.5%/1.0% Skew Random Loss...");
+    let g34 = run_gate34_post_merge_tbf_fast_tier_blackhole_and_skew_random_loss()?;
+    println!(
+        "  Gate 34 (100% FastOutage + 0.5/1% Loss): Outages={}/{}, AT0.5={:.1}M, AT1.2+Heal={:.1}M (Heal={}), Loss0.5%/1%={:.1}M/{:.1}M [{}]\n",
+        g34.outage_phases_completed,
+        g34.outage_phases_tested,
+        g34.outage_05s_mbps,
+        g34.outage_12s_with_recovery_mbps,
+        g34.fast_tier_recovered_after_heal,
+        g34.skew_loss_05pct_mbps,
+        g34.skew_loss_10pct_mbps,
+        if g34.passed { "PASS" } else { "FAIL" }
+    );
+
+    println!("[23/24] Running Gate 35: FlowBalanced 16-Stream Interleaved Per-Path FEC Isolation (0 Route Leaks, Full-K, Mid-Block Relay Kill)...");
+    let g35 = run_gate35_flow_balanced_per_path_fec_isolation_and_midblock_kill()?;
+    println!(
+        "  Gate 35 (FlowBalanced Per-Path FEC)   : Streams={}, RouteViolations={}, AvgK={:.1}, Wire@5%={:.3}x, MidBlockKillRec={}, SHA256={} [{}]\n",
+        g35.interleaved_streams,
+        g35.cross_path_route_violations,
+        g35.avg_fec_block_k,
+        g35.wire_multiplier_at_5pct,
+        g35.mid_block_relay_kill_recovered,
+        g35.all_sha256_verified,
+        if g35.passed { "PASS" } else { "FAIL" }
+    );
+
+    println!("[24/24] Running Gate 36: Equal-RTT 80M+15M ETT + 60ms WAN 500M (>330M Single-Stream) + Live 6-Proc 50MB Down & 20MB TPROXY POST Upload...");
+    let g36 = run_gate36_high_bdp_300plus_equal_rtt_ett_and_live_tproxy_upload()?;
+    println!(
+        "  Gate 36 (300M+ WAN + ETT + Live POST) : EqualRTT={:.1}M ({:.1}x), WAN60ms={:.1}M, Live50MDown={:.1}M, Live20MUp={:.1}M, AuthFail={} [{}]\n",
+        g36.equal_rtt_80m_15m_combined_mbps,
+        g36.equal_rtt_path0_to_path1_ratio,
+        g36.wan_60ms_500m_single_stream_mbps,
+        g36.live_6proc_50mb_download_mbps,
+        g36.live_6proc_20mb_tproxy_upload_mbps,
+        g36.live_metrics_relay_auth_failures,
+        if g36.passed { "PASS" } else { "FAIL" }
     );
 
     let all_passed = g1_ok
@@ -907,10 +1037,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         && g29.passed
         && g30.passed
         && g31.passed
-        && g32.passed;
+        && g32.passed
+        && g33.passed
+        && g34.passed
+        && g35.passed
+        && g36.passed;
 
     let report = FullSuiteReport {
-        project: "Волок (Volok v0.5.1)".to_string(),
+        project: "Волок (Volok v0.5.2)".to_string(),
         author: "Routuber.org (https://routuber.org)".to_string(),
         license: "Apache-2.0".to_string(),
         gate1_burst15_goodput_mbps: t2.burst_15.goodput_mbps,
@@ -952,6 +1086,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         gate30_multi_paused_20mb_and_lost_window: g30,
         gate31_relay_gmac_v2_and_flow_binding: g31,
         gate32_idle_chatter_entropy_and_live_6proc: g32,
+        gate33_closed_window_reverse_outage_reopen: g33,
+        gate34_unidir_fast_blackhole_and_skew_loss: g34,
+        gate35_flow_balanced_per_path_fec_isolation: g35,
+        gate36_high_bdp_300plus_ett_and_live_upload: g36,
         all_gates_passed: all_passed,
     };
 
@@ -962,7 +1100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(mpath) = args.md_out {
         fs::write(
             &mpath,
-            format!("Volok v0.5.1 32-Gate Report: all_passed={all_passed}\n"),
+            format!("Volok v0.5.2 36-Gate Report: all_passed={all_passed}\n"),
         )?;
     }
 
@@ -1057,15 +1195,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Gate 32 (10s Idle <=4 pkt/s + CSPRNG 24-Launch Entropy + Live 6-Process OS TPROXY)",
                 report.gate32_idle_chatter_entropy_and_live_6proc.passed,
             ),
+            (
+                "Gate 33 (RFC 9000 Closed-Window Reopen Across 0.6s/1.5s/3s/10s Reverse Outages)",
+                report.gate33_closed_window_reverse_outage_reopen.passed,
+            ),
+            (
+                "Gate 34 (Post-Merge TBF 100% Unidirectional Fast-Tier Blackhole + 0.5%/1% Skew Loss)",
+                report.gate34_unidir_fast_blackhole_and_skew_loss.passed,
+            ),
+            (
+                "Gate 35 (FlowBalanced 16-Stream Per-Path FEC Isolation + Mid-Block Relay Kill)",
+                report.gate35_flow_balanced_per_path_fec_isolation.passed,
+            ),
+            (
+                "Gate 36 (Equal-RTT 80+15M ETT + 330M+ 60ms WAN + Live 6-Proc 50M Down & 20M TPROXY Upload)",
+                report.gate36_high_bdp_300plus_ett_and_live_upload.passed,
+            ),
         ];
         let failed: Vec<&str> = checks
             .iter()
             .filter_map(|&(name, ok)| if ok { None } else { Some(name) })
             .collect();
         eprintln!("FAILED GATES: {}", failed.join(", "));
-        return Err(format!("Volok v0.5.1 Pass Gates failed: {}", failed.join(", ")).into());
+        return Err(format!("Volok v0.5.2 Pass Gates failed: {}", failed.join(", ")).into());
     }
-    println!("ALL 32 VOLOK v0.5.1 PASS GATES SUCCEEDED (0 leaks, 0 UDP router drops, 100% FEC-eviction recovery, Multi-Core Sharded Server).");
+    println!("ALL 36 VOLOK v0.5.2 PASS GATES SUCCEEDED (0 leaks, 0 UDP router drops, 100% FEC-eviction recovery, Multi-Core Sharded Server).");
     Ok(())
 }
 
@@ -1155,7 +1309,7 @@ fn run_gate5_memory_wall_3200_streams() -> Result<MemoryWallReport, Box<dyn std:
     for round in 0..26u64 {
         now_us += 12_000;
         for (tenant_idx, (c_sess, s_sess)) in pairs.iter_mut().enumerate() {
-            if tenant_idx % 10 == 0 {
+            if tenant_idx.is_multiple_of(10) {
                 let t_ssh = Instant::now();
                 let probe_ts = now_us + (tenant_idx as u64) * 50;
                 let mut ssh_probe = [0u8; 64];
@@ -1377,7 +1531,7 @@ fn run_gate6_real_sigstop_udp_starvation(
     cli_sock.send_batch(&[(srv_addr, init_pkt.as_slice())])?;
     let mut cli_crypto = None;
     for attempt in 0..200u32 {
-        if attempt > 0 && attempt % 25 == 0 {
+        if attempt > 0 && attempt.is_multiple_of(25) {
             let _ = cli_sock.send_batch(&[(srv_addr, init_pkt.as_slice())]);
         }
         thread::sleep(Duration::from_millis(5));
@@ -1549,7 +1703,7 @@ fn run_gate7_rekey_and_port_migration_soak(
         };
         client.fec_enc.update_loss_estimate(loss_rate.max(0.08));
 
-        if step > 0 && step % 60 == 0 && port_migrations < 6 {
+        if step > 0 && step.is_multiple_of(60) && port_migrations < 6 {
             cli_sock = BatchUdpSocket::bind("127.0.0.1:0".parse()?, 1_048_576)?;
             port_migrations += 1;
         }
@@ -1874,12 +2028,12 @@ fn run_gate15_wire_integrity_fuzz_and_cookie_ddos(
     for i in 0..fuzz_total {
         let len = (i % 1240) + 1;
         fuzz_rng.fill_bytes(&mut buf[..len]);
-        if i % 3 == 0 {
+        if i.is_multiple_of(3) {
             buf[0] = 0xC3;
             if len >= 5 {
                 buf[1..5].copy_from_slice(&[0, 0, 0, 1]);
             }
-        } else if i % 5 == 0 && len >= 3 {
+        } else if i.is_multiple_of(5) && len >= 3 {
             buf[0..3].copy_from_slice(&[0x16, 0xFE, 0xFD]);
         }
         if let Ok(HandshakeEnvelope::ClientInitial { noise_payload, .. }) =
@@ -2281,7 +2435,7 @@ fn run_gate19_multi_relay_zero_drop_cascade_mesh(
                 }
             }
         }
-        if step <= 260 && step % 2 == 0 {
+        if step <= 260 && step.is_multiple_of(2) {
             let mut vpkt = vec![0u8; 128];
             vpkt[0] = 0x45;
             vpkt[1] = 46 << 2;
@@ -2293,7 +2447,7 @@ fn run_gate19_multi_relay_zero_drop_cascade_mesh(
                 val_sent += 1;
             }
         }
-        if step <= 260 && step % 8 == 0 {
+        if step <= 260 && step.is_multiple_of(8) {
             let mut cpkt = vec![0xC2u8; 1328];
             cpkt[0] = 0x45;
             cpkt[1] = 32 << 2;
@@ -3827,7 +3981,7 @@ fn run_gate24_multicore_sharded_server_and_bidir_backpressure(
         now_us += 500;
 
         // Kick off shards even before client sends data
-        if step == 0 || step % 4 == 0 {
+        if step == 0 || step.is_multiple_of(4) {
             let _ = shard_senders[0].send((now_us, 0, Vec::new()));
             let _ = shard_senders[1].send((now_us, 0, Vec::new()));
         }
@@ -3848,7 +4002,7 @@ fn run_gate24_multicore_sharded_server_and_bidir_backpressure(
         }
 
         // Tenant 2 emits 256 CS2 1328B UDP packets
-        if game_sent < target_game && step % 2 == 0 {
+        if game_sent < target_game && step.is_multiple_of(2) {
             game_pkt[28..32].copy_from_slice(&(game_sent as u32).to_be_bytes());
             if cli2.send_gaming_packet(now_us, &game_pkt).is_ok() {
                 game_sent += 1;
@@ -5885,7 +6039,9 @@ fn run_gate32_idle_chatter_fec_accounting_entropy_and_live_6proc_tproxy(
 
         cid_pairs.insert((dcid, scid));
         sizes.insert(init_wire.len());
-        if init_wire.len() % 16 == 0 || (init_wire.len() + RELAY_ENVELOPE_OVERHEAD) % 16 == 0 {
+        if init_wire.len().is_multiple_of(16)
+            || (init_wire.len() + RELAY_ENVELOPE_OVERHEAD).is_multiple_of(16)
+        {
             mod16_violations += 1;
         }
         full_dgrams.insert(init_wire);
@@ -6174,6 +6330,1219 @@ fn run_live_6process_tproxy_e2e_verification() -> Result<(bool, f64), Box<dyn st
             && got_page.len() == page_bytes
             && sha256_bytes(&got_page) == page_hash;
         Ok((ok, page_ms))
+    });
+
+    drop(guard);
+    res
+}
+
+/// **Gate 33** (`REVIEW (2).md` P1 #1 + `window-test.patch` — `RFC 9000 §4.1–4.2` Closed Window Reopen & Post-Recovery Idle Discipline):
+fn run_gate33_closed_window_reverse_outage_reopen_and_idle_silence(
+) -> Result<ClosedWindowOutageReopenReport, Box<dyn std::error::Error>> {
+    let target_bytes = 32_000_000usize;
+    let payload = deterministic_payload(target_bytes, 0x3300_2027);
+    let expected_hash = sha256_bytes(&payload);
+    let pool = PacketPool::new(16_384);
+    let gaps_ms: [u64; 4] = [600, 1_500, 3_000, 10_000];
+
+    let mut completed = 0usize;
+    let mut all_sha = true;
+    let mut max_idle_pps = 0.0f64;
+    let mut all_inflight_zero = true;
+
+    for (run_idx, &gap_ms) in gaps_ms.iter().enumerate() {
+        let (c_cry, s_cry) = make_crypto_pair(0x3300_0010 + run_idx as u32)?;
+        let cfg = SessionConfig {
+            active_paths: 3,
+            max_streams: 16,
+            initial_bw_bps: 25_000_000,
+            enable_sizing_probes: true,
+            enable_gaming_fast_lane: false,
+            gaming_fast_lane_max_bytes_per_sec: 64_000,
+            fec: FecConfig::default(),
+        };
+        let mut srv =
+            TransportSession::new(cfg.clone(), pool.clone(), SessionQuota::new(4096), s_cry);
+        let mut cli = TransportSession::new(cfg, pool.clone(), SessionQuota::new(2048), c_cry);
+        srv.fec_enc.reset_loss_estimate(0.0);
+        cli.fec_enc.reset_loss_estimate(0.0);
+
+        let mut now_us = 10_000u64;
+        let mut tx_pos = 0usize;
+        let mut tx_fin = false;
+        let mut rx_buf = Vec::with_capacity(target_bytes);
+        let mut rx_fin = false;
+        let warmup_bytes = 1_048_576usize;
+        let mut pause_started_us: Option<u64> = None;
+        let pause_dur_us = 5_000_000u64;
+        let gap_us = gap_ms * 1_000;
+
+        let max_steps = ((18_000 + gap_ms * 2) as usize).max(24_000);
+        for _ in 0..max_steps {
+            now_us += 2_000;
+
+            while !tx_fin && srv.can_accept_stream_data(1) {
+                let end = (tx_pos + 16_384).min(target_bytes);
+                let is_last = end == target_bytes;
+                match srv.send_stream_data(now_us, 1, &payload[tx_pos..end], is_last) {
+                    Ok(n) if n > 0 => {
+                        tx_pos += n;
+                        if tx_pos == target_bytes && is_last {
+                            tx_fin = true;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+
+            for mut d in srv.poll_transmit(now_us)? {
+                let _ = cli.on_datagram_in_place(now_us + 15_000, d.path_id, &mut d.bytes);
+            }
+
+            let can_read = match pause_started_us {
+                None => true,
+                Some(p_start) => now_us >= p_start + pause_dur_us,
+            };
+            if can_read {
+                while let Some((ch, fin)) = cli.recv_stream_data(1, 65_536) {
+                    if !ch.is_empty() {
+                        rx_buf.extend_from_slice(&ch);
+                    }
+                    if fin {
+                        rx_fin = true;
+                    }
+                    if pause_started_us.is_none() && rx_buf.len() >= warmup_bytes {
+                        pause_started_us = Some(now_us);
+                        break;
+                    }
+                    if ch.is_empty() {
+                        break;
+                    }
+                }
+            }
+
+            let in_reverse_outage = pause_started_us.is_some_and(|p_start| {
+                let resume_us = p_start + pause_dur_us;
+                now_us >= resume_us.saturating_sub(50_000) && now_us < resume_us + gap_us
+            });
+
+            for mut d in cli.poll_transmit(now_us + 16_000)? {
+                if !in_reverse_outage {
+                    let _ = srv.on_datagram_in_place(now_us + 30_000, d.path_id, &mut d.bytes);
+                }
+            }
+
+            if rx_fin && rx_buf.len() == target_bytes {
+                break;
+            }
+        }
+
+        if rx_fin && rx_buf.len() == target_bytes {
+            completed += 1;
+            if sha256_bytes(&rx_buf) != expected_hash {
+                all_sha = false;
+            }
+        } else {
+            all_sha = false;
+        }
+
+        for _ in 0..500 {
+            now_us += 2_000;
+            for mut d in srv.poll_transmit(now_us)? {
+                let _ = cli.on_datagram_in_place(now_us + 15_000, d.path_id, &mut d.bytes);
+            }
+            for mut d in cli.poll_transmit(now_us + 16_000)? {
+                let _ = srv.on_datagram_in_place(now_us + 30_000, d.path_id, &mut d.bytes);
+            }
+        }
+        if srv.wire_bytes_in_flight() != 0 || cli.wire_bytes_in_flight() != 0 {
+            all_inflight_zero = false;
+        }
+
+        let mut cli_idle_pkts = 0usize;
+        for _ in 0..2_500 {
+            now_us += 2_000;
+            for mut d in srv.poll_transmit(now_us)? {
+                let _ = cli.on_datagram_in_place(now_us + 15_000, d.path_id, &mut d.bytes);
+            }
+            let c_out = cli.poll_transmit(now_us + 16_000)?;
+            cli_idle_pkts += c_out.len();
+            for mut d in c_out {
+                let _ = srv.on_datagram_in_place(now_us + 30_000, d.path_id, &mut d.bytes);
+            }
+        }
+        let idle_pps = (cli_idle_pkts as f64) / 5.0;
+        if idle_pps > max_idle_pps {
+            max_idle_pps = idle_pps;
+        }
+
+        srv.fec_enc.clear_history();
+        cli.fec_enc.clear_history();
+    }
+
+    let (sc_cry, ss_cry) = make_crypto_pair(0x3300_0099)?;
+    let scfg = SessionConfig {
+        active_paths: 2,
+        max_streams: 16,
+        initial_bw_bps: 20_000_000,
+        enable_sizing_probes: false,
+        enable_gaming_fast_lane: false,
+        gaming_fast_lane_max_bytes_per_sec: 64_000,
+        fec: FecConfig::default(),
+    };
+    let mut ssrv =
+        TransportSession::new(scfg.clone(), pool.clone(), SessionQuota::new(2048), ss_cry);
+    let mut scli = TransportSession::new(scfg, pool.clone(), SessionQuota::new(512), sc_cry);
+    ssrv.fec_enc.reset_loss_estimate(0.0);
+    scli.fec_enc.reset_loss_estimate(0.0);
+
+    let per_s = 350_000usize;
+    let sess_goal = per_s * 4;
+    let mut s_tx = [0usize; 4];
+    let mut s_fin = [false; 4];
+    let mut s_read = 0usize;
+    let mut now = 10_000u64;
+    for _ in 0..7_000 {
+        now += 2_000;
+        for i in 0..4 {
+            let sid = (i as u32) * 2 + 1;
+            while !s_fin[i] && ssrv.can_accept_stream_data(sid) {
+                let end = (s_tx[i] + 8_192).min(per_s);
+                let is_last = end == per_s;
+                match ssrv.send_stream_data(now, sid, &payload[s_tx[i]..end], is_last) {
+                    Ok(n) if n > 0 => {
+                        s_tx[i] += n;
+                        if s_tx[i] == per_s && is_last {
+                            s_fin[i] = true;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        for mut d in ssrv.poll_transmit(now)? {
+            let _ = scli.on_datagram_in_place(now + 10_000, d.path_id, &mut d.bytes);
+        }
+        if now >= 2_000_000 {
+            for i in 0..4 {
+                let sid = (i as u32) * 2 + 1;
+                while let Some((ch, _)) = scli.recv_stream_data(sid, 65_536) {
+                    if ch.is_empty() {
+                        break;
+                    }
+                    s_read += ch.len();
+                }
+            }
+        }
+        for mut d in scli.poll_transmit(now + 11_000)? {
+            if (1_950_000..5_050_000).contains(&now) {
+                continue;
+            }
+            let _ = ssrv.on_datagram_in_place(now + 20_000, d.path_id, &mut d.bytes);
+        }
+        if s_read == sess_goal {
+            break;
+        }
+    }
+    let sess_rwnd_ok = s_read == sess_goal;
+    ssrv.fec_enc.clear_history();
+    scli.fec_enc.clear_history();
+    drop(ssrv);
+    drop(scli);
+
+    let leaked = pool.in_flight_slots();
+    let passed = completed == 4
+        && all_sha
+        && sess_rwnd_ok
+        && max_idle_pps <= 2.0
+        && all_inflight_zero
+        && leaked == 0;
+
+    Ok(ClosedWindowOutageReopenReport {
+        transfer_bytes: target_bytes,
+        pause_sec: 5.0,
+        outage_gaps_ms: gaps_ms,
+        completed_outage_runs: completed,
+        session_rwnd_outage_recovered: sess_rwnd_ok,
+        post_reopen_idle_pkt_per_sec: max_idle_pps,
+        post_reopen_inflight_zero: all_inflight_zero,
+        all_sha256_verified: all_sha,
+        leaked_slots: leaked,
+        passed,
+    })
+}
+
+/// **Gate 34** (`REVIEW (2).md` P1 #2 + Random Loss Skew — Exact `Delay -> Shared Post-Merge 100M TBF` Topology):
+fn run_gate34_post_merge_tbf_fast_tier_blackhole_and_skew_random_loss(
+) -> Result<FastTierBlackholeAndSkewLossReport, Box<dyn std::error::Error>> {
+    let payload_50m = Arc::new(deterministic_payload(50_000_000, 0x3400_2027));
+    let pool = PacketPool::new(24_576);
+
+    let run_post_merge_tbf = |seed_id: u32,
+                              bytes_target: usize,
+                              outage_window_us: Option<(u64, u64)>,
+                              random_s2c_loss: f64|
+     -> Result<(f64, bool, u64), Box<dyn std::error::Error>> {
+        let (c_cry, s_cry) = make_crypto_pair(seed_id)?;
+        let cfg = SessionConfig {
+            active_paths: 3,
+            max_streams: 16,
+            initial_bw_bps: 12_500_000,
+            enable_sizing_probes: true,
+            enable_gaming_fast_lane: false,
+            gaming_fast_lane_max_bytes_per_sec: 64_000,
+            fec: FecConfig {
+                history_blocks: 192,
+                rx_window_blocks: 256,
+                max_k: 32,
+                flush_deadline_us: 2_500,
+                ..FecConfig::default()
+            },
+        };
+        let mut srv =
+            TransportSession::new(cfg.clone(), pool.clone(), SessionQuota::new(8192), s_cry);
+        let mut cli = TransportSession::new(cfg, pool.clone(), SessionQuota::new(4096), c_cry);
+        srv.multipath.set_mode(MultipathMode::AdaptiveStriping);
+        cli.multipath.set_mode(MultipathMode::AdaptiveStriping);
+        for pid in 0..4u8 {
+            srv.multipath.set_path_relay_group(pid, u16::from(pid));
+            cli.multipath.set_path_relay_group(pid, u16::from(pid));
+        }
+
+        let s2c_owd_us: [u64; 4] = [30_000, 30_000, 60_000, 60_000];
+        let c2s_owd_us: [u64; 4] = [30_000, 30_000, 30_000, 30_000];
+
+        let mut now_us = 10_000u64;
+        let start_us = now_us;
+        let mut pre_tbf_pipes: [VecDeque<(u64, Vec<u8>)>; 4] =
+            std::array::from_fn(|_| VecDeque::with_capacity(512));
+        let mut post_tbf_ready: [VecDeque<(u64, Vec<u8>)>; 4] =
+            std::array::from_fn(|_| VecDeque::with_capacity(256));
+        let mut c2s_pipes: [VecDeque<(u64, Vec<u8>)>; 4] =
+            std::array::from_fn(|_| VecDeque::with_capacity(128));
+        let mut tbf = FiniteTbfLink::new(100.0, 65_536, 1_000_000, now_us);
+
+        let mut tx_pos = 0usize;
+        let mut tx_fin = false;
+        let mut rx_out = Vec::with_capacity(bytes_target);
+        let mut rx_fin = false;
+        let mut rng = ChaCha8Rng::seed_from_u64(0x3434_9999 ^ u64::from(seed_id));
+        let mut fast_tx_after_heal = 0u64;
+
+        for _ in 0..32_000 {
+            now_us += 500;
+            let rel_us = now_us - start_us;
+
+            while !tx_fin && srv.can_accept_stream_data(1) {
+                let end = (tx_pos + 32_768).min(bytes_target);
+                let is_last = end == bytes_target;
+                match srv.send_stream_data(now_us, 1, &payload_50m[tx_pos..end], is_last) {
+                    Ok(n) if n > 0 => {
+                        tx_pos += n;
+                        if tx_pos == bytes_target && is_last {
+                            tx_fin = true;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+
+            let in_fast_outage = outage_window_us
+                .is_some_and(|(o_start, o_end)| rel_us >= o_start && rel_us < o_end);
+            let after_heal = outage_window_us
+                .is_some_and(|(_, o_end)| o_end < u64::MAX && rel_us >= o_end + 800_000);
+
+            for d in srv.poll_transmit(now_us)? {
+                let pid = d.path_id & 3;
+                if after_heal && pid <= 1 && d.bytes.len() > 300 {
+                    fast_tx_after_heal += 1;
+                }
+                if in_fast_outage && pid <= 1 {
+                    continue;
+                }
+                if random_s2c_loss > 0.0 && rng.gen::<f64>() < random_s2c_loss {
+                    continue;
+                }
+                pre_tbf_pipes[pid as usize].push_back((now_us + s2c_owd_us[pid as usize], d.bytes));
+            }
+
+            for (pid, pipe) in pre_tbf_pipes.iter_mut().enumerate() {
+                while pipe.front().is_some_and(|(ts, _)| *ts <= now_us) {
+                    if let Some((_, pkt)) = pipe.pop_front() {
+                        tbf.enqueue(pid as u8, 0, pkt);
+                    }
+                }
+            }
+            tbf.step_release(now_us, &mut post_tbf_ready);
+
+            for (pid, ready_q) in post_tbf_ready.iter_mut().enumerate() {
+                while let Some((_, mut pkt)) = ready_q.pop_front() {
+                    let _ = cli.on_datagram_in_place(now_us, pid as u8, &mut pkt);
+                }
+            }
+
+            while let Some((ch, fin)) = cli.recv_stream_data(1, 131_072) {
+                if !ch.is_empty() {
+                    rx_out.extend_from_slice(&ch);
+                }
+                if fin {
+                    rx_fin = true;
+                }
+                if ch.is_empty() {
+                    break;
+                }
+            }
+
+            for d in cli.poll_transmit(now_us)? {
+                let pid = (d.path_id as usize) & 3;
+                c2s_pipes[pid].push_back((now_us + c2s_owd_us[pid], d.bytes));
+            }
+            for (pid, pipe) in c2s_pipes.iter_mut().enumerate() {
+                while pipe.front().is_some_and(|(ts, _)| *ts <= now_us) {
+                    if let Some((_, mut pkt)) = pipe.pop_front() {
+                        let _ = srv.on_datagram_in_place(now_us, pid as u8, &mut pkt);
+                    }
+                }
+            }
+
+            if rx_fin && rx_out.len() == bytes_target {
+                break;
+            }
+        }
+
+        let elapsed_s = ((now_us.saturating_sub(start_us)).max(1) as f64) / 1_000_000.0;
+        let mbps = ((rx_out.len() as f64) * 8.0) / elapsed_s / 1_000_000.0;
+        let sha_ok = rx_out.len() == bytes_target
+            && sha256_bytes(&rx_out) == sha256_bytes(&payload_50m[..bytes_target]);
+        srv.fec_enc.clear_history();
+        cli.fec_enc.clear_history();
+        Ok((mbps, sha_ok, fast_tx_after_heal))
+    };
+
+    let phases: [(u32, usize, u64, u64); 5] = [
+        (0x3401, 25_000_000, 450_000, u64::MAX),
+        (0x3402, 50_000_000, 500_000, u64::MAX),
+        (0x3403, 25_000_000, 850_000, u64::MAX),
+        (0x3404, 50_000_000, 1_200_000, 3_200_000),
+        (0x3405, 25_000_000, 1_600_000, u64::MAX),
+    ];
+
+    let mut phases_ok = 0usize;
+    let mut mbps_at05 = 0.0f64;
+    let mut mbps_at12 = 0.0f64;
+    let mut healed_ok = false;
+    let mut all_sha = true;
+
+    for &(sid, sz, o_start, o_end) in &phases {
+        let (mbps, ok, fast_after) = run_post_merge_tbf(sid, sz, Some((o_start, o_end)), 0.0)?;
+        if ok {
+            phases_ok += 1;
+        } else {
+            all_sha = false;
+        }
+        if sid == 0x3402 {
+            mbps_at05 = mbps;
+        } else if sid == 0x3404 {
+            mbps_at12 = mbps;
+            healed_ok = fast_after >= 200;
+        }
+    }
+
+    let (loss_05_mbps, sha_l05, _) = run_post_merge_tbf(0x3410, 30_000_000, None, 0.005)?;
+    let (loss_10_mbps, sha_l10, _) = run_post_merge_tbf(0x3411, 30_000_000, None, 0.010)?;
+    all_sha = all_sha && sha_l05 && sha_l10;
+
+    let leaked = pool.in_flight_slots();
+    let passed = phases_ok == phases.len()
+        && all_sha
+        && healed_ok
+        && mbps_at05 >= 45.0
+        && mbps_at12 >= 50.0
+        && loss_05_mbps >= 60.0
+        && loss_10_mbps >= 50.0
+        && leaked == 0;
+
+    Ok(FastTierBlackholeAndSkewLossReport {
+        outage_phases_tested: phases.len(),
+        outage_phases_completed: phases_ok,
+        outage_05s_mbps: mbps_at05,
+        outage_12s_with_recovery_mbps: mbps_at12,
+        fast_tier_recovered_after_heal: healed_ok,
+        skew_loss_05pct_mbps: loss_05_mbps,
+        skew_loss_10pct_mbps: loss_10_mbps,
+        all_sha256_verified: all_sha,
+        leaked_slots: leaked,
+        passed,
+    })
+}
+
+/// **Gate 35** (`REVIEW (2).md` P2 — `FlowBalanced` Multi-Stream Per-Path FEC Accumulators, Wire Efficiency & Mid-Block Kill):
+fn run_gate35_flow_balanced_per_path_fec_isolation_and_midblock_kill(
+) -> Result<FlowBalancedPerPathFecIsolationReport, Box<dyn std::error::Error>> {
+    let num_streams = 16usize;
+    let per_stream_bytes = 256 * 1024usize;
+    let payloads: Vec<Vec<u8>> = (0..num_streams)
+        .map(|i| deterministic_payload(per_stream_bytes, 0x3500_0000_u64 + i as u64))
+        .collect();
+    let hashes: Vec<[u8; 32]> = payloads.iter().map(|p| sha256_bytes(p)).collect();
+    let pool = PacketPool::new(24_576);
+
+    let (c_cry, s_cry) = make_crypto_pair(0x3500_0100)?;
+    let cfg = SessionConfig {
+        active_paths: 3,
+        max_streams: 32,
+        initial_bw_bps: 30_000_000,
+        enable_sizing_probes: false,
+        enable_gaming_fast_lane: false,
+        gaming_fast_lane_max_bytes_per_sec: 64_000,
+        fec: FecConfig {
+            max_k: 24,
+            flush_deadline_us: 3_000,
+            ..FecConfig::default()
+        },
+    };
+    let mut srv = TransportSession::new(cfg.clone(), pool.clone(), SessionQuota::new(4096), s_cry);
+    let mut cli = TransportSession::new(cfg.clone(), pool.clone(), SessionQuota::new(4096), c_cry);
+    srv.set_multipath_mode(MultipathMode::FlowBalanced);
+    cli.set_multipath_mode(MultipathMode::FlowBalanced);
+    srv.fec_enc.reset_loss_estimate(0.05);
+    for pid in 0..4u8 {
+        srv.multipath
+            .record_rtt_and_ack(pid, 40_000 + u64::from(pid) * 2_000, 0.0);
+        cli.multipath
+            .record_rtt_and_ack(pid, 40_000 + u64::from(pid) * 2_000, 0.0);
+    }
+
+    let mut expected_pin = [0u8; 16];
+    for (i, pin_slot) in expected_pin.iter_mut().enumerate().take(num_streams) {
+        let sid = (i as u32) * 2 + 1;
+        *pin_slot = srv
+            .multipath
+            .select_tx_path_for_stream(5_000, Some(sid), 1024, 30_000_000);
+    }
+
+    let mut tx_off = [0usize; 16];
+    let mut tx_fin = [false; 16];
+    let mut rx_bufs: Vec<Vec<u8>> = (0..num_streams)
+        .map(|_| Vec::with_capacity(per_stream_bytes))
+        .collect();
+    let mut rx_fin = [false; 16];
+    let mut route_violations = 0usize;
+    let mut wire_seq = 0usize;
+    let mut now_us = 10_000u64;
+
+    for tick in 0..6_000u64 {
+        now_us += 1_000;
+        srv.fec_enc.reset_loss_estimate(0.05);
+
+        for step_i in 0..num_streams {
+            let idx = if (tick & 1) == 0 {
+                step_i
+            } else {
+                num_streams - 1 - step_i
+            };
+            let sid = (idx as u32) * 2 + 1;
+            if !tx_fin[idx] && srv.can_accept_stream_data(sid) {
+                let end = (tx_off[idx] + 2_048).min(per_stream_bytes);
+                let is_last = end == per_stream_bytes;
+                if let Ok(n) =
+                    srv.send_stream_data(now_us, sid, &payloads[idx][tx_off[idx]..end], is_last)
+                {
+                    tx_off[idx] += n;
+                    if tx_off[idx] == per_stream_bytes && is_last {
+                        tx_fin[idx] = true;
+                    }
+                }
+            }
+        }
+
+        for d in srv.poll_transmit(now_us)? {
+            wire_seq += 1;
+            let is_dropped = wire_seq % 29 == 11 && tick < 4_500;
+            if is_dropped {
+                continue;
+            }
+            cli.on_datagram(now_us + 20_000, d.path_id, &d.bytes)?;
+            for i in 0..num_streams {
+                let sid = (i as u32) * 2 + 1;
+                while let Some((ch, fin)) = cli.recv_stream_data(sid, 65_536) {
+                    if !ch.is_empty() {
+                        if d.path_id != expected_pin[i] {
+                            route_violations += 1;
+                        }
+                        rx_bufs[i].extend_from_slice(&ch);
+                    }
+                    if fin {
+                        rx_fin[i] = true;
+                    }
+                    if ch.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        for mut d in cli.poll_transmit(now_us + 21_000)? {
+            let _ = srv.on_datagram_in_place(now_us + 40_000, d.path_id, &mut d.bytes);
+        }
+        // Drain shards reconstructed asynchronously by `cli.fec_dec.poll_recovery` inside `cli.poll_transmit`
+        // so they are not misattributed to the next tick's first unrelated `d.path_id`!
+        for i in 0..num_streams {
+            let sid = (i as u32) * 2 + 1;
+            while let Some((ch, fin)) = cli.recv_stream_data(sid, 65_536) {
+                if !ch.is_empty() {
+                    rx_bufs[i].extend_from_slice(&ch);
+                }
+                if fin {
+                    rx_fin[i] = true;
+                }
+                if ch.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        if rx_fin.iter().all(|&f| f) {
+            break;
+        }
+    }
+
+    let blocks_emitted = u64::from(srv.fec_enc.latest_emitted_block_id()).max(1);
+    let avg_k = (srv.fec_enc.total_systematic_sent as f64) / (blocks_emitted as f64);
+    let wire_mult = srv.wire_multiplier();
+    let part_a_sha = (0..num_streams)
+        .all(|i| rx_bufs[i].len() == per_stream_bytes && sha256_bytes(&rx_bufs[i]) == hashes[i]);
+    srv.fec_enc.clear_history();
+    cli.fec_enc.clear_history();
+    drop(srv);
+    drop(cli);
+
+    let (kc_cry, ks_cry) = make_crypto_pair(0x3500_0200)?;
+    let kcfg = SessionConfig {
+        enable_sizing_probes: true,
+        ..cfg
+    };
+    let mut ksrv =
+        TransportSession::new(kcfg.clone(), pool.clone(), SessionQuota::new(4096), ks_cry);
+    let mut kcli = TransportSession::new(kcfg, pool.clone(), SessionQuota::new(4096), kc_cry);
+    ksrv.set_multipath_mode(MultipathMode::FlowBalanced);
+    kcli.set_multipath_mode(MultipathMode::FlowBalanced);
+    ksrv.fec_enc.reset_loss_estimate(0.05);
+    for pid in 0..4u8 {
+        ksrv.multipath.record_rtt_and_ack(pid, 35_000, 0.0);
+        kcli.multipath.record_rtt_and_ack(pid, 35_000, 0.0);
+    }
+
+    let kill_len = 64 * 1024usize;
+    let mut k_tx = [0usize; 8];
+    let mut k_fin_tx = [false; 8];
+    let mut k_rx: [Vec<u8>; 8] = std::array::from_fn(|_| Vec::with_capacity(kill_len));
+    let mut k_fin_rx = [false; 8];
+    let mut kt = 10_000u64;
+    for step in 0..4_500u64 {
+        kt += 1_000;
+        let path0_dead = step >= 30;
+        for i in 0..8 {
+            let sid = (i as u32) * 2 + 1;
+            if !k_fin_tx[i] && ksrv.can_accept_stream_data(sid) {
+                let end = (k_tx[i] + 1_024).min(kill_len);
+                let is_last = end == kill_len;
+                if let Ok(n) = ksrv.send_stream_data(kt, sid, &payloads[i][k_tx[i]..end], is_last) {
+                    k_tx[i] += n;
+                    if k_tx[i] == kill_len && is_last {
+                        k_fin_tx[i] = true;
+                    }
+                }
+            }
+        }
+        for mut d in ksrv.poll_transmit(kt)? {
+            if path0_dead && d.path_id == 0 {
+                continue;
+            }
+            let _ = kcli.on_datagram_in_place(kt + 15_000, d.path_id, &mut d.bytes);
+        }
+        for i in 0..8 {
+            let sid = (i as u32) * 2 + 1;
+            while let Some((ch, fin)) = kcli.recv_stream_data(sid, 32_768) {
+                if !ch.is_empty() {
+                    k_rx[i].extend_from_slice(&ch);
+                }
+                if fin {
+                    k_fin_rx[i] = true;
+                }
+                if ch.is_empty() {
+                    break;
+                }
+            }
+        }
+        for mut d in kcli.poll_transmit(kt + 16_000)? {
+            if path0_dead && d.path_id == 0 {
+                continue;
+            }
+            let _ = ksrv.on_datagram_in_place(kt + 30_000, d.path_id, &mut d.bytes);
+        }
+        if k_fin_rx.iter().all(|&f| f) {
+            break;
+        }
+    }
+    let kill_ok =
+        (0..8).all(|i| k_rx[i].len() == kill_len && k_rx[i].as_slice() == &payloads[i][..kill_len]);
+    ksrv.fec_enc.clear_history();
+    kcli.fec_enc.clear_history();
+    drop(ksrv);
+    drop(kcli);
+
+    let leaked = pool.in_flight_slots();
+    let passed = part_a_sha
+        && route_violations == 0
+        && avg_k >= 16.0
+        && wire_mult <= 1.28
+        && kill_ok
+        && leaked == 0;
+
+    Ok(FlowBalancedPerPathFecIsolationReport {
+        interleaved_streams: num_streams,
+        cross_path_route_violations: route_violations,
+        avg_fec_block_k: avg_k,
+        wire_multiplier_at_5pct: wire_mult,
+        mid_block_relay_kill_recovered: kill_ok,
+        all_sha256_verified: part_a_sha && kill_ok,
+        leaked_slots: leaked,
+        passed,
+    })
+}
+
+/// **Gate 36** (`REVIEW (2).md` Pre-Prod #1, #2 + `upload.log` + Tester `300+ Mbps` Xray WAN Benchmark):
+fn run_gate36_high_bdp_300plus_equal_rtt_ett_and_live_tproxy_upload(
+) -> Result<HighBdp300PlusEttAndLiveUploadReport, Box<dyn std::error::Error>> {
+    let pool = PacketPool::new(32_768);
+    let payload_50m = Arc::new(deterministic_payload(50_000_000, 0x3600_5000));
+
+    let ett_bytes = 32_000_000usize;
+    let (ec_cry, es_cry) = make_crypto_pair(0x3600_0001)?;
+    let ecfg = SessionConfig {
+        active_paths: 2,
+        max_streams: 8,
+        initial_bw_bps: 11_875_000,
+        enable_sizing_probes: true,
+        enable_gaming_fast_lane: false,
+        gaming_fast_lane_max_bytes_per_sec: 64_000,
+        fec: FecConfig::default(),
+    };
+    let mut esrv =
+        TransportSession::new(ecfg.clone(), pool.clone(), SessionQuota::new(4096), es_cry);
+    let mut ecli = TransportSession::new(ecfg, pool.clone(), SessionQuota::new(4096), ec_cry);
+    esrv.fec_enc.reset_loss_estimate(0.0);
+    ecli.fec_enc.reset_loss_estimate(0.0);
+    esrv.multipath.set_mode(MultipathMode::AdaptiveStriping);
+    esrv.multipath.disable_proactive_port_hops();
+    ecli.multipath.disable_proactive_port_hops();
+    esrv.multipath.record_rtt_and_ack(0, 30_000, 0.0);
+    esrv.multipath.record_rtt_and_ack(1, 30_000, 0.0);
+    ecli.multipath.record_rtt_and_ack(0, 30_000, 0.0);
+    ecli.multipath.record_rtt_and_ack(1, 30_000, 0.0);
+
+    let mut et = 10_000u64;
+    let e_start = et;
+    let mut tbf_p0 = FiniteTbfLink::new(80.0, 65_536, 1_000_000, et);
+    let mut tbf_p1 = FiniteTbfLink::new(15.0, 32_768, 500_000, et);
+    let mut s2c_e: [VecDeque<(u64, Vec<u8>)>; 4] =
+        std::array::from_fn(|_| VecDeque::with_capacity(256));
+    let mut c2s_e: [VecDeque<(u64, Vec<u8>)>; 4] =
+        std::array::from_fn(|_| VecDeque::with_capacity(128));
+    let mut e_tx = 0usize;
+    let mut e_fin_tx = false;
+    let mut e_rx = Vec::with_capacity(ett_bytes);
+    let mut e_fin_rx = false;
+
+    for _ in 0..16_000 {
+        et += 500;
+        while !e_fin_tx && esrv.can_accept_stream_data(1) {
+            let end = (e_tx + 32_768).min(ett_bytes);
+            let is_last = end == ett_bytes;
+            match esrv.send_stream_data(et, 1, &payload_50m[e_tx..end], is_last) {
+                Ok(n) if n > 0 => {
+                    e_tx += n;
+                    if e_tx == ett_bytes && is_last {
+                        e_fin_tx = true;
+                    }
+                }
+                _ => break,
+            }
+        }
+        for d in esrv.poll_transmit(et)? {
+            match d.path_id {
+                0 => tbf_p0.enqueue(0, 15_000, d.bytes),
+                other => tbf_p1.enqueue(other, 15_000, d.bytes),
+            }
+        }
+        tbf_p0.step_release(et, &mut s2c_e);
+        tbf_p1.step_release(et, &mut s2c_e);
+        for (pid, pipe) in s2c_e.iter_mut().enumerate().take(3) {
+            while pipe.front().is_some_and(|(ts, _)| *ts <= et) {
+                if let Some((_, mut pkt)) = pipe.pop_front() {
+                    let _ = ecli.on_datagram_in_place(et, pid as u8, &mut pkt);
+                }
+            }
+        }
+        while let Some((ch, fin)) = ecli.recv_stream_data(1, 131_072) {
+            if !ch.is_empty() {
+                e_rx.extend_from_slice(&ch);
+            }
+            if fin {
+                e_fin_rx = true;
+            }
+            if ch.is_empty() {
+                break;
+            }
+        }
+        for d in ecli.poll_transmit(et)? {
+            let pid = (d.path_id as usize) & 3;
+            c2s_e[pid].push_back((et + 15_000, d.bytes));
+        }
+        for (pid, pipe) in c2s_e.iter_mut().enumerate().take(3) {
+            while pipe.front().is_some_and(|(ts, _)| *ts <= et) {
+                if let Some((_, mut pkt)) = pipe.pop_front() {
+                    let _ = esrv.on_datagram_in_place(et, pid as u8, &mut pkt);
+                }
+            }
+        }
+        if e_fin_rx && e_rx.len() == ett_bytes {
+            break;
+        }
+    }
+    let ett_sec = ((et.saturating_sub(e_start)).max(1) as f64) / 1_000_000.0;
+    let ett_mbps = ((e_rx.len() as f64) * 8.0) / ett_sec / 1_000_000.0;
+    let p0_pkts = esrv.multipath.paths()[0].tx_packets.max(1) as f64;
+    let p1_pkts = esrv
+        .multipath
+        .paths()
+        .iter()
+        .skip(1)
+        .map(|p| p.tx_packets)
+        .sum::<u64>()
+        .max(1) as f64;
+    let ett_ratio = p0_pkts / p1_pkts;
+    let ett_sha =
+        e_rx.len() == ett_bytes && sha256_bytes(&e_rx) == sha256_bytes(&payload_50m[..ett_bytes]);
+    esrv.fec_enc.clear_history();
+    ecli.fec_enc.clear_history();
+    drop(esrv);
+    drop(ecli);
+
+    let wan_bytes = 50_000_000usize;
+    let (wc_cry, ws_cry) = make_crypto_pair(0x3600_0002)?;
+    let wcfg = SessionConfig {
+        active_paths: 3,
+        max_streams: 16,
+        initial_bw_bps: 12_500_000,
+        enable_sizing_probes: true,
+        enable_gaming_fast_lane: false,
+        gaming_fast_lane_max_bytes_per_sec: 64_000,
+        fec: FecConfig::default(),
+    };
+    let mut wsrv =
+        TransportSession::new(wcfg.clone(), pool.clone(), SessionQuota::new(8192), ws_cry);
+    let mut wcli = TransportSession::new(wcfg, pool.clone(), SessionQuota::new(4096), wc_cry);
+    wsrv.fec_enc.reset_loss_estimate(0.0);
+    wcli.fec_enc.reset_loss_estimate(0.0);
+
+    let mut wt = 10_000u64;
+    let w_start = wt;
+    let s2c_w_owd: [u64; 4] = [30_000, 30_000, 60_000, 60_000];
+    let mut pre_w: [VecDeque<(u64, Vec<u8>)>; 4] =
+        std::array::from_fn(|_| VecDeque::with_capacity(1024));
+    let mut post_w: [VecDeque<(u64, Vec<u8>)>; 4] =
+        std::array::from_fn(|_| VecDeque::with_capacity(512));
+    let mut c2s_w: [VecDeque<(u64, Vec<u8>)>; 4] =
+        std::array::from_fn(|_| VecDeque::with_capacity(256));
+    let mut wan_tbf = FiniteTbfLink::new(500.0, 262_144, 4_000_000, wt);
+    let mut w_tx = 0usize;
+    let mut w_fin_tx = false;
+    let mut w_rx = Vec::with_capacity(wan_bytes);
+    let mut w_fin_rx = false;
+
+    for _ in 0..10_000 {
+        wt += 250;
+        while !w_fin_tx && wsrv.can_accept_stream_data(1) {
+            let end = (w_tx + 32_768).min(wan_bytes);
+            let is_last = end == wan_bytes;
+            match wsrv.send_stream_data(wt, 1, &payload_50m[w_tx..end], is_last) {
+                Ok(n) if n > 0 => {
+                    w_tx += n;
+                    if w_tx == wan_bytes && is_last {
+                        w_fin_tx = true;
+                    }
+                }
+                _ => break,
+            }
+        }
+        for d in wsrv.poll_transmit(wt)? {
+            let pid = (d.path_id as usize) & 3;
+            pre_w[pid].push_back((wt + s2c_w_owd[pid], d.bytes));
+        }
+        for (pid, pipe) in pre_w.iter_mut().enumerate() {
+            while pipe.front().is_some_and(|(ts, _)| *ts <= wt) {
+                if let Some((_, pkt)) = pipe.pop_front() {
+                    wan_tbf.enqueue(pid as u8, 0, pkt);
+                }
+            }
+        }
+        wan_tbf.step_release(wt, &mut post_w);
+        for (pid, rq) in post_w.iter_mut().enumerate() {
+            while let Some((_, mut pkt)) = rq.pop_front() {
+                let _ = wcli.on_datagram_in_place(wt, pid as u8, &mut pkt);
+            }
+        }
+        while let Some((ch, fin)) = wcli.recv_stream_data(1, 262_144) {
+            if !ch.is_empty() {
+                w_rx.extend_from_slice(&ch);
+            }
+            if fin {
+                w_fin_rx = true;
+            }
+            if ch.is_empty() {
+                break;
+            }
+        }
+        for d in wcli.poll_transmit(wt)? {
+            let pid = (d.path_id as usize) & 3;
+            c2s_w[pid].push_back((wt + 30_000, d.bytes));
+        }
+        for (pid, pipe) in c2s_w.iter_mut().enumerate() {
+            while pipe.front().is_some_and(|(ts, _)| *ts <= wt) {
+                if let Some((_, mut pkt)) = pipe.pop_front() {
+                    let _ = wsrv.on_datagram_in_place(wt, pid as u8, &mut pkt);
+                }
+            }
+        }
+        if w_fin_rx && w_rx.len() == wan_bytes {
+            break;
+        }
+    }
+    let wan_sec = ((wt.saturating_sub(w_start)).max(1) as f64) / 1_000_000.0;
+    let wan_mbps = ((w_rx.len() as f64) * 8.0) / wan_sec / 1_000_000.0;
+    let wan_sha = w_rx.len() == wan_bytes && sha256_bytes(&w_rx) == sha256_bytes(&payload_50m);
+    wsrv.fec_enc.clear_history();
+    wcli.fec_enc.clear_history();
+    drop(wsrv);
+    drop(wcli);
+
+    let (live_down_mbps, live_up_mbps, rx_drops_m, auth_fails_m, live_sha_ok) =
+        run_live_6process_50mb_down_20mb_upload_and_metrics(Arc::clone(&payload_50m))?;
+
+    let leaked = pool.in_flight_slots();
+    let passed = ett_sha
+        && (70.0..=96.0).contains(&ett_mbps)
+        && ett_ratio >= 4.0
+        && wan_sha
+        && wan_mbps >= 320.0
+        && live_sha_ok
+        && live_down_mbps >= 300.0
+        && live_up_mbps >= 140.0
+        && rx_drops_m == 0
+        && auth_fails_m >= 8
+        && leaked == 0;
+
+    Ok(HighBdp300PlusEttAndLiveUploadReport {
+        equal_rtt_80m_15m_combined_mbps: ett_mbps,
+        equal_rtt_path0_to_path1_ratio: ett_ratio,
+        wan_60ms_500m_single_stream_mbps: wan_mbps,
+        live_6proc_50mb_download_mbps: live_down_mbps,
+        live_6proc_20mb_tproxy_upload_mbps: live_up_mbps,
+        live_metrics_rx_queue_drops: rx_drops_m,
+        live_metrics_relay_auth_failures: auth_fails_m,
+        all_sha256_verified: ett_sha && wan_sha && live_sha_ok,
+        leaked_slots: leaked,
+        passed,
+    })
+}
+
+fn parse_prom_metric(body: &str, name: &str) -> Option<u64> {
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(name) {
+            let val_str = rest.trim();
+            if let Ok(v) = val_str.parse::<u64>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn run_live_6process_50mb_down_20mb_upload_and_metrics(
+    payload_50m: Arc<Vec<u8>>,
+) -> Result<(f64, f64, u64, u64, bool), Box<dyn std::error::Error>> {
+    let exe = std::env::current_exe()?;
+    let bin_dir = exe.parent().ok_or("missing executable parent directory")?;
+    let srv_bin = bin_dir.join("volok-server");
+    let rel_bin = bin_dir.join("volok-relay");
+    let cli_bin = bin_dir.join("volok-client");
+
+    let down_bytes = 50_000_000usize;
+    let up_bytes = 20_000_000usize;
+    let down_expected_hash = sha256_bytes(&payload_50m[..down_bytes]);
+    let up_expected_hash = sha256_bytes(&payload_50m[..up_bytes]);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+
+    let work_dir = std::env::temp_dir().join(format!("volok_g36_live_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir)?;
+
+    struct ProcGuard(Vec<std::process::Child>, PathBuf);
+    impl Drop for ProcGuard {
+        fn drop(&mut self) {
+            for c in &mut self.0 {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            let _ = fs::remove_dir_all(&self.1);
+        }
+    }
+    let mut guard = ProcGuard(Vec::new(), work_dir.clone());
+
+    let res: Result<(f64, f64, u64, u64, bool), Box<dyn std::error::Error>> = rt.block_on(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin_addr = origin_listener.local_addr()?;
+        let p_clone = Arc::clone(&payload_50m);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = origin_listener.accept().await {
+                let _ = s.set_nodelay(true);
+                let blob = Arc::clone(&p_clone);
+                tokio::spawn(async move {
+                    let mut hdr = [0u8; 8];
+                    if s.read_exact(&mut hdr).await.is_ok() {
+                        if &hdr == b"GET50MB!" {
+                            let _ = s.write_all(&blob[..50_000_000]).await;
+                            let _ = s.shutdown().await;
+                        } else if &hdr == b"POST20M!" {
+                            let mut body = Vec::with_capacity(20_000_000);
+                            if s.read_to_end(&mut body).await.is_ok() {
+                                let digest = sha256_bytes(&body);
+                                let _ = s.write_all(&digest).await;
+                                let _ = s.shutdown().await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let srv_keys = StaticKeypair::generate()?;
+        let cli_keys = StaticKeypair::generate()?;
+        let relay_tok_hex = vlk_io_linux::encode_hex_32(&[0xC3u8; 32]);
+        let srv_port = pick_free_port(true)?;
+        let srv_metrics_port = pick_free_port(false)?;
+        let rel0_metrics_port = pick_free_port(false)?;
+        let cli_metrics_port = pick_free_port(false)?;
+
+        let srv_cfg_path = work_dir.join("server.toml");
+        fs::write(
+            &srv_cfg_path,
+            format!(
+                r#"listen_addrs = ["127.0.0.1:{srv_port}"]
+listen_range_ip = "127.0.0.1"
+metrics_listen = "127.0.0.1:{srv_metrics_port}"
+tunnel_subnet_base = "10.240.0.0"
+tunnel_subnet_prefix = 16
+private_key_hex = "{}"
+allowed_clients_hex = []
+avoid_mod16_lengths = true
+enable_gaming_fast_lane = true
+cookie_flood_threshold_per_sec = 500
+max_sessions = 64
+pool_slots = 16384
+session_quota_slots = 8192
+max_streams_per_session = 64
+fec_max_k = 32
+fec_flush_deadline_us = 2500
+worker_threads = 2
+multipath_mode = "adaptive_striping"
+"#,
+                vlk_io_linux::encode_hex_32(&srv_keys.private)
+            ),
+        )?;
+        guard.0.push(
+            Command::new(&srv_bin)
+                .args(["run", "--config"])
+                .arg(&srv_cfg_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+
+        let mut relay_ports = Vec::with_capacity(4);
+        let mut relay_entries_toml = String::new();
+        for r_idx in 0..4 {
+            let r_port = pick_free_port(true)?;
+            relay_ports.push(r_port);
+            let r_cfg_path = work_dir.join(format!("relay_{r_idx}.toml"));
+            let m_line = if r_idx == 0 {
+                format!("metrics_listen = \"127.0.0.1:{rel0_metrics_port}\"\n")
+            } else {
+                String::new()
+            };
+            fs::write(
+                &r_cfg_path,
+                format!(
+                    r#"listen_addrs = ["127.0.0.1:{r_port}"]
+listen_range_ip = "127.0.0.1"
+{m_line}next_hops = ["127.0.0.1:{srv_port}"]
+upstream_port_range_span = 1
+downstream_relay_token_hex = "{relay_tok_hex}"
+upstream_flow_quota_hop = true
+max_flows = 256
+"#
+                ),
+            )?;
+            guard.0.push(
+                Command::new(&rel_bin)
+                    .args(["run", "--config"])
+                    .arg(&r_cfg_path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?,
+            );
+            {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    relay_entries_toml,
+                    r#"[[cascade_relays]]
+label = "r{r_idx}"
+addr = "127.0.0.1:{r_port}"
+port_range_span = 1
+relay_token_hex = "{relay_tok_hex}"
+
+"#
+                );
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let tproxy_port = pick_free_port(false)?;
+        let tproxy_addr: SocketAddr = format!("127.0.0.1:{tproxy_port}").parse()?;
+        let cli_cfg_path = work_dir.join("client.toml");
+        fs::write(
+            &cli_cfg_path,
+            format!(
+                r#"server_addr = "127.0.0.1:{srv_port}"
+server_port_range_span = 1
+server_public_key_hex = "{}"
+client_private_key_hex = "{}"
+client_public_key_hex = "{}"
+wire_profile = "quic_v1_rfc9001"
+quic_sni_pool = []
+cps_pre_flight_templates = []
+calibration_preamble_packets = 1
+avoid_mod16_lengths = true
+flow_quota_port_rotation = false
+proactive_port_hop_mb = 16
+enable_gaming_fast_lane = true
+active_paths = 3
+multipath_mode = "adaptive_striping"
+transparent_tcp_listen = "{tproxy_addr}"
+transparent_tcp_fallback_dst = "{origin_addr}"
+metrics_listen = "127.0.0.1:{cli_metrics_port}"
+pool_slots = 8192
+session_quota_slots = 4096
+max_tcp_flows = 64
+fec_max_k = 32
+fec_flush_deadline_us = 2500
+
+{relay_entries_toml}"#,
+                vlk_io_linux::encode_hex_32(&srv_keys.public),
+                vlk_io_linux::encode_hex_32(&cli_keys.private),
+                vlk_io_linux::encode_hex_32(&cli_keys.public),
+            ),
+        )?;
+        guard.0.push(
+            Command::new(&cli_bin)
+                .args(["run", "--config"])
+                .arg(&cli_cfg_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+
+        let mut down_sock_opt = None;
+        for _ in 0..80 {
+            if let Ok(s) = tokio::net::TcpStream::connect(tproxy_addr).await {
+                down_sock_opt = Some(s);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut down_sock =
+            down_sock_opt.ok_or("volok-client TPROXY listener offline in Gate 36")?;
+        let _ = down_sock.set_nodelay(true);
+
+        let t_down = Instant::now();
+        down_sock.write_all(b"GET50MB!").await?;
+        down_sock.shutdown().await?;
+        let mut got_down = Vec::with_capacity(down_bytes);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            down_sock.read_to_end(&mut got_down),
+        )
+        .await??;
+        let down_sec = t_down.elapsed().as_secs_f64().max(1e-6);
+        let down_mbps = ((got_down.len() as f64) * 8.0) / down_sec / 1_000_000.0;
+
+        let mut up_sock = tokio::net::TcpStream::connect(tproxy_addr).await?;
+        let _ = up_sock.set_nodelay(true);
+        let t_up = Instant::now();
+        up_sock.write_all(b"POST20M!").await?;
+        up_sock.write_all(&payload_50m[..up_bytes]).await?;
+        up_sock.shutdown().await?;
+        let mut echo_digest = Vec::with_capacity(32);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            up_sock.read_to_end(&mut echo_digest),
+        )
+        .await??;
+        let up_sec = t_up.elapsed().as_secs_f64().max(1e-6);
+        let up_mbps = ((up_bytes as f64) * 8.0) / up_sec / 1_000_000.0;
+
+        let probe_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let rel0_target: SocketAddr = format!("127.0.0.1:{}", relay_ports[0]).parse()?;
+        for i in 0..10u8 {
+            let _ = probe_sock.send_to(&[0xDE ^ i; 72], rel0_target).await;
+        }
+        tokio::time::sleep(Duration::from_millis(620)).await;
+
+        let fetch_prom = |port: u16| async move {
+            let mut s = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")).await?;
+            s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await?;
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await?;
+            Ok::<String, Box<dyn std::error::Error>>(resp)
+        };
+        let cli_prom = fetch_prom(cli_metrics_port).await?;
+        let srv_prom = fetch_prom(srv_metrics_port).await?;
+        let rel_prom = fetch_prom(rel0_metrics_port).await?;
+
+        let rx_drops = parse_prom_metric(&cli_prom, "volok_rx_queue_drops_total").unwrap_or(999)
+            + parse_prom_metric(&srv_prom, "volok_rx_queue_drops_total").unwrap_or(999);
+        let auth_fails =
+            parse_prom_metric(&rel_prom, "volok_relay_auth_failures_total").unwrap_or(0);
+
+        let sha_ok = got_down.len() == down_bytes
+            && sha256_bytes(&got_down) == down_expected_hash
+            && echo_digest.as_slice() == up_expected_hash.as_slice();
+
+        Ok((down_mbps, up_mbps, rx_drops, auth_fails, sha_ok))
     });
 
     drop(guard);

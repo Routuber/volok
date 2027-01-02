@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-//! **Волок Клиент (`volok-client v0.5.1`)** — Dual-Thread Router Architecture (Core #1 Dedicated UDP
+//! **Волок Клиент (`volok-client v0.5.2`)** — Dual-Thread Router Architecture (Core #1 Dedicated UDP
 //! `poll` + zero-alloc `recv_batch_in_place` + `RelayEnvelope v2` `AES-128-GMAC-64` Directional Verification,
 //! Core #2 In-Place AEAD + Adaptive FEC + `StreamWindow` Bounded Multi-Stream Fairness + `Split-TCP PEP` / `KernelTcpProxy`),
 //! $N+1$ Multipath Cascade Fan-In, Zero-Wait `0.00 ms` Competitive UDP Gaming Fast-Lane, and `SIGHUP` Zero-Drop Relay Hot-Reload.
@@ -27,7 +27,7 @@ use vlk_crypto::{CipherKind, ClientHandshake, StaticKeypair};
 use vlk_fec::FecConfig;
 use vlk_io_linux::{
     decode_hex_32, encode_hex_32, serve_metrics_http, BatchUdpSocket, KernelTcpProxy,
-    LinuxTunDevice, TelemetrySnapshot, TunnelVisionGuard,
+    LinuxTunDevice, RxScratchPool, TelemetrySnapshot, TunnelVisionGuard,
 };
 use vlk_multipath::{CascadeEndpointPool, CascadeRelayEndpoint, MultipathMode};
 use vlk_pep::{encode_stream_preamble, PepConfig, SplitTcpProxy};
@@ -42,7 +42,7 @@ use vlk_wire::{
 #[command(
     name = "volok-client",
     version,
-    about = "Волок (Volok v0.5.1) Dual-Thread Multi-Relay Cascade + 0ms UDP Gaming Client — Routuber.org"
+    about = "Волок (Volok v0.5.2) Dual-Thread Multi-Relay Cascade + 0ms UDP Gaming Client — Routuber.org"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -154,8 +154,8 @@ impl Default for ClientConfig {
             transparent_tcp_listen: None,
             transparent_tcp_fallback_dst: None,
             metrics_listen: Some("127.0.0.1:9109".parse().expect("valid addr")),
-            pool_slots: 4096,
-            session_quota_slots: 2048,
+            pool_slots: 8192,
+            session_quota_slots: 4096,
             max_tcp_flows: 256,
             fec_max_k: 32,
             fec_flush_deadline_us: 2_500,
@@ -164,8 +164,16 @@ impl Default for ClientConfig {
 }
 
 struct RxSocketEntry {
+    path_id: u8,
     sock: BatchUdpSocket,
     auth: Option<RelayAuthenticator>,
+}
+
+#[derive(Default)]
+struct ClientIoCounters {
+    rx_queue_drops: AtomicU64,
+    tx_drop_packets: AtomicU64,
+    relay_auth_failures: AtomicU64,
 }
 
 type KernelTcpOpenMsg = (
@@ -198,7 +206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Keygen => {
             let kp = StaticKeypair::generate()?;
             println!(
-                "# Волок (Volok v0.5.1) Client Identity (OpenWrt / Linux) — https://routuber.org"
+                "# Волок (Volok v0.5.2) Client Identity (OpenWrt / Linux) — https://routuber.org"
             );
             println!(
                 "client_private_key_hex = \"{}\"",
@@ -214,7 +222,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..ClientConfig::default()
             };
             println!(
-                "# Волок (Volok v0.5.1) Multi-Relay Cascade Router Client Configuration (Apache-2.0 — Routuber.org)\n{}",
+                "# Волок (Volok v0.5.2) Multi-Relay Cascade Router Client Configuration (Apache-2.0 — Routuber.org)\n{}",
                 toml::to_string_pretty(&cfg)?
             );
         }
@@ -294,14 +302,28 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 fn sync_rx_worker_table(
     path_sockets: &[BatchUdpSocket],
     path_auths: &[Option<RelayAuthenticator>],
+    retiring: &[(u8, BatchUdpSocket, Option<RelayAuthenticator>, u64)],
     shared_table: &Arc<StdRwLock<Vec<RxSocketEntry>>>,
     gen_counter: &Arc<AtomicU64>,
 ) {
-    let mut next = Vec::with_capacity(path_sockets.len());
+    let mut next = Vec::with_capacity(path_sockets.len() + retiring.len());
     for (idx, sock) in path_sockets.iter().enumerate() {
         if let Ok(cloned) = sock.try_clone_batch() {
             let auth = path_auths.get(idx).cloned().flatten();
-            next.push(RxSocketEntry { sock: cloned, auth });
+            next.push(RxSocketEntry {
+                path_id: idx as u8,
+                sock: cloned,
+                auth,
+            });
+        }
+    }
+    for (pid, rsock, rauth, _) in retiring {
+        if let Ok(cloned) = rsock.try_clone_batch() {
+            next.push(RxSocketEntry {
+                path_id: *pid,
+                sock: cloned,
+                auth: rauth.clone(),
+            });
         }
     }
     if let Ok(mut guard) = shared_table.write() {
@@ -319,23 +341,29 @@ fn spawn_dedicated_udp_rx_worker(
     gen_counter: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
     tx_to_dataplane: mpsc::Sender<Vec<(u8, Vec<u8>)>>,
+    rx_pool: RxScratchPool,
+    io_counters: Arc<ClientIoCounters>,
 ) -> Result<std::thread::JoinHandle<()>, std::io::Error> {
     std::thread::Builder::new()
         .name("volok-udp-rx".to_string())
         .spawn(move || {
             let mut local_gen = 0u64;
             let mut poll_sockets: Vec<BatchUdpSocket> = Vec::new();
+            let mut poll_pids: Vec<u8> = Vec::new();
             let mut auths: Vec<Option<RelayAuthenticator>> = Vec::new();
+            let mut local_stash: Vec<Vec<u8>> = Vec::with_capacity(128);
 
             while !stop_flag.load(Ordering::Relaxed) {
                 let cur_gen = gen_counter.load(Ordering::Acquire);
                 if cur_gen != local_gen {
                     if let Ok(guard) = shared_table.read() {
                         poll_sockets.clear();
+                        poll_pids.clear();
                         auths.clear();
                         for entry in guard.iter() {
                             if let Ok(s) = entry.sock.try_clone_batch() {
                                 poll_sockets.push(s);
+                                poll_pids.push(entry.path_id);
                                 auths.push(entry.auth.clone());
                             }
                         }
@@ -356,15 +384,22 @@ fn spawn_dedicated_udp_rx_worker(
                     let mut batch_out: Vec<(u8, Vec<u8>)> = Vec::new();
                     let mut drained_any = false;
                     for (idx, sock) in poll_sockets.iter().enumerate() {
-                        let pid = idx as u8;
+                        let pid = poll_pids.get(idx).copied().unwrap_or(idx as u8);
                         let auth = auths.get(idx).and_then(|a| a.as_ref());
                         if let Ok(got) = sock.recv_batch_in_place(64, |_, pkt| {
                             if let Some(a) = auth {
                                 if let Ok(unwrapped) = a.unwrap(pkt) {
-                                    batch_out.push((pid, unwrapped.to_vec()));
+                                    let buf =
+                                        rx_pool.copy_with_local_stash(&mut local_stash, unwrapped);
+                                    batch_out.push((pid, buf));
+                                } else {
+                                    io_counters
+                                        .relay_auth_failures
+                                        .fetch_add(1, Ordering::Relaxed);
                                 }
                             } else {
-                                batch_out.push((pid, pkt.to_vec()));
+                                let buf = rx_pool.copy_with_local_stash(&mut local_stash, pkt);
+                                batch_out.push((pid, buf));
                             }
                         }) {
                             if got > 0 {
@@ -372,8 +407,19 @@ fn spawn_dedicated_udp_rx_worker(
                             }
                         }
                     }
-                    if !batch_out.is_empty() && tx_to_dataplane.blocking_send(batch_out).is_err() {
-                        return;
+                    if !batch_out.is_empty() {
+                        match tx_to_dataplane.try_send(batch_out) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(dropped_batch)) => {
+                                io_counters
+                                    .rx_queue_drops
+                                    .fetch_add(dropped_batch.len() as u64, Ordering::Relaxed);
+                                let mut ret: Vec<Vec<u8>> =
+                                    dropped_batch.into_iter().map(|(_, b)| b).collect();
+                                rx_pool.recycle_batch(&mut ret);
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => return,
+                        }
                     }
                     if !drained_any {
                         break;
@@ -724,6 +770,7 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
     };
 
     let (ktcp_open_tx, mut ktcp_open_rx) = mpsc::channel::<KernelTcpOpenMsg>(256);
+    let ktcp_up_notify = Arc::new(tokio::sync::Notify::new());
     if let Some(tproxy_addr) = cfg.transparent_tcp_listen {
         let proxy = Arc::new(KernelTcpProxy::bind(tproxy_addr)?);
         info!(
@@ -734,6 +781,7 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
         let proxy_bound_addr = proxy.local_addr()?;
         let fallback_dst = cfg.transparent_tcp_fallback_dst;
         let open_tx_acc = ktcp_open_tx.clone();
+        let up_notify_acc = Arc::clone(&ktcp_up_notify);
         tokio::spawn(async move {
             let mut next_ktcp_sid: u32 = 0x0040_0001;
             loop {
@@ -755,10 +803,10 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                 };
                 let sid = next_ktcp_sid;
                 next_ktcp_sid = next_ktcp_sid.wrapping_add(2);
-                // Dedicated per-socket bounded uplink (`8 * 32 KiB = 256 KiB`) and downlink queues
+                // Dedicated per-socket bounded uplink (`16 * 32 KiB = 512 KiB`) and downlink queues
                 // so Linux kernel TCP `SO_RCVBUF` exerts isolated per-connection backpressure!
-                let (up_tx, up_rx) = mpsc::channel::<(Vec<u8>, bool)>(8);
-                let (down_tx, mut down_rx) = mpsc::channel::<(Vec<u8>, bool)>(32);
+                let (up_tx, up_rx) = mpsc::channel::<(Vec<u8>, bool)>(64);
+                let (down_tx, mut down_rx) = mpsc::channel::<(Vec<u8>, bool)>(64);
                 if open_tx_acc
                     .send((sid, orig_dst, up_rx, down_tx))
                     .await
@@ -767,18 +815,21 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                     break;
                 }
                 let (mut r_half, mut w_half) = stream.into_split();
+                let up_wake = Arc::clone(&up_notify_acc);
                 tokio::spawn(async move {
                     let mut rbuf = vec![0u8; 32_768];
                     loop {
                         match r_half.read(&mut rbuf).await {
                             Ok(0) | Err(_) => {
                                 let _ = up_tx.send((Vec::new(), true)).await;
+                                up_wake.notify_one();
                                 break;
                             }
                             Ok(n) => {
                                 if up_tx.send((rbuf[..n].to_vec(), false)).await.is_err() {
                                     break;
                                 }
+                                up_wake.notify_one();
                             }
                         }
                     }
@@ -809,23 +860,36 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
     }
 
     // Launch Dedicated Core #1 UDP Ingress & RelayEnvelope v2 GMAC Verification worker thread!
+    let rx_scratch_pool = RxScratchPool::new(256, 1024);
+    let io_counters = Arc::new(ClientIoCounters::default());
     let shared_rx_table = Arc::new(StdRwLock::new(Vec::new()));
     let rx_table_gen = Arc::new(AtomicU64::new(0));
     let rx_stop_flag = Arc::new(AtomicBool::new(false));
-    let (udp_rx_tx, mut udp_rx_rx) = mpsc::channel::<Vec<(u8, Vec<u8>)>>(256);
+    let (udp_rx_tx, mut udp_rx_rx) = mpsc::channel::<Vec<(u8, Vec<u8>)>>(512);
+    let mut retiring_sockets: Vec<(u8, BatchUdpSocket, Option<RelayAuthenticator>, u64)> =
+        Vec::new();
     let mut rx_worker_handle = None;
     if tcp_fallback_stream.is_none() {
-        sync_rx_worker_table(&path_sockets, &path_auths, &shared_rx_table, &rx_table_gen);
+        sync_rx_worker_table(
+            &path_sockets,
+            &path_auths,
+            &retiring_sockets,
+            &shared_rx_table,
+            &rx_table_gen,
+        );
         rx_worker_handle = Some(spawn_dedicated_udp_rx_worker(
             Arc::clone(&shared_rx_table),
             Arc::clone(&rx_table_gen),
             Arc::clone(&rx_stop_flag),
             udp_rx_tx,
+            rx_scratch_pool.clone(),
+            Arc::clone(&io_counters),
         )?);
-        info!("Spawned dedicated Core #1 volok-udp-rx OS thread (poll + recv_batch_in_place + AES-128-GMAC-64)");
+        info!("Spawned dedicated Core #1 volok-udp-rx OS thread (poll + RxScratchPool + AES-128-GMAC-64)");
     } else {
         drop(udp_rx_tx);
     }
+    let mut rx_recycle_vec: Vec<Vec<u8>> = Vec::with_capacity(128);
 
     let mut sighup = signal(SignalKind::hangup())?;
     let mut path_generations: Vec<u32> = session
@@ -853,7 +917,7 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
             || session.pending_bulk_datagrams() > 0
             || now_pre.saturating_sub(last_activity_us) < 100_000
         {
-            Duration::from_millis(1)
+            Duration::from_micros(400)
         } else {
             Duration::from_millis(15)
         };
@@ -871,7 +935,7 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                             let moved = cascade_pool.hot_reload_endpoints(new_eps);
                             session.multipath.sync_relay_groups(&cascade_pool);
                             path_auths = build_path_authenticators(total_paths, &cascade_pool);
-                            sync_rx_worker_table(&path_sockets, &path_auths, &shared_rx_table, &rx_table_gen);
+                            sync_rx_worker_table(&path_sockets, &path_auths, &retiring_sockets, &shared_rx_table, &rx_table_gen);
                             last_cfg_mtime = file_mtime(config_path);
                             info!(
                                 reassigned_paths = moved,
@@ -885,7 +949,9 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
             maybe_batch = udp_rx_rx.recv(), if tcp_fallback_stream.is_none() => {
                 first_udp_batch = maybe_batch;
             }
-            () = tokio::time::sleep(housekeep_dur) => {}
+            () = ktcp_up_notify.notified() => {}
+            () = tokio::task::yield_now(), if session.has_ready_paced_work() => {}
+            () = tokio::time::sleep(housekeep_dur), if !session.has_ready_paced_work() => {}
         }
 
         let now_us = boot.elapsed().as_micros() as u64;
@@ -905,6 +971,7 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                             sync_rx_worker_table(
                                 &path_sockets,
                                 &path_auths,
+                                &retiring_sockets,
                                 &shared_rx_table,
                                 &rx_table_gen,
                             );
@@ -936,9 +1003,10 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                     if session.on_datagram_in_place(now_us, pid, &mut pkt).is_ok() {
                         cascade_pool.record_rx_on_path(pid);
                     }
+                    rx_recycle_vec.push(pkt);
                 }
             }
-            for _ in 0..8 {
+            for _ in 0..256 {
                 let Ok(more_batch) = udp_rx_rx.try_recv() else {
                     break;
                 };
@@ -946,18 +1014,29 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                     if session.on_datagram_in_place(now_us, pid, &mut pkt).is_ok() {
                         cascade_pool.record_rx_on_path(pid);
                     }
+                    rx_recycle_vec.push(pkt);
                 }
             }
+            rx_scratch_pool.recycle_batch(&mut rx_recycle_vec);
 
             let mut sockets_mutated = false;
             let mut need_group_sync = false;
+            let mut newly_rebound_pids: Vec<u8> = Vec::new();
+            let prev_ret_len = retiring_sockets.len();
+            retiring_sockets.retain(|&(_, _, _, exp_us)| now_us < exp_us);
+            if retiring_sockets.len() != prev_ret_len {
+                sockets_mutated = true;
+            }
             for (idx, p_meta) in session.multipath.paths().iter().enumerate() {
                 if idx < path_generations.len()
                     && p_meta.local_port_generation != path_generations[idx]
                 {
                     if let Ok(new_sock) = BatchUdpSocket::bind(bind_any, 4 * 1024 * 1024) {
-                        path_sockets[idx] = new_sock;
+                        let old_sock = std::mem::replace(&mut path_sockets[idx], new_sock);
+                        let old_auth = path_auths.get(idx).cloned().flatten();
+                        retiring_sockets.push((idx as u8, old_sock, old_auth, now_us + 2_500_000));
                         path_generations[idx] = p_meta.local_port_generation;
+                        newly_rebound_pids.push(idx as u8);
                         sockets_mutated = true;
                     }
                 }
@@ -967,12 +1046,20 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                         || cascade_pool.check_downlink_silence_rehome(idx as u8, 32)
                     {
                         need_group_sync = true;
+                        let old_auth = path_auths.get(idx).cloned().flatten();
                         path_auths[idx] = cascade_pool
                             .endpoint_for_path(idx as u8)
                             .and_then(|e| e.relay_token)
                             .map(|t| RelayAuthenticator::new_client_side(&t));
                         if let Ok(new_sock) = BatchUdpSocket::bind(bind_any, 4 * 1024 * 1024) {
-                            path_sockets[idx] = new_sock;
+                            let old_sock = std::mem::replace(&mut path_sockets[idx], new_sock);
+                            retiring_sockets.push((
+                                idx as u8,
+                                old_sock,
+                                old_auth,
+                                now_us + 2_500_000,
+                            ));
+                            newly_rebound_pids.push(idx as u8);
                             sockets_mutated = true;
                         }
                         info!(
@@ -983,11 +1070,20 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                     }
                 }
             }
+            for rpid in newly_rebound_pids {
+                session.emit_immediate_path_probe(now_us, rpid);
+            }
             if need_group_sync {
                 session.multipath.sync_relay_groups(&cascade_pool);
             }
             if sockets_mutated || need_group_sync {
-                sync_rx_worker_table(&path_sockets, &path_auths, &shared_rx_table, &rx_table_gen);
+                sync_rx_worker_table(
+                    &path_sockets,
+                    &path_auths,
+                    &retiring_sockets,
+                    &shared_rx_table,
+                    &rx_table_gen,
+                );
             }
         }
 
@@ -1035,35 +1131,40 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                 let sid = ktcp_ids[(start_pos + offset) % ktcp_ids.len()];
                 ktcp_rr_cursor = sid.wrapping_add(1);
                 if let Some(ks) = ktcp_streams.get_mut(&sid) {
-                    // Pull from this socket's bounded channel only when `pending_uplink` has < 2 items,
-                    // keeping total userspace RAM per TCP socket strictly <= 320 KiB!
-                    while !ks.uplink_fin_queued && ks.pending_uplink.len() < 2 {
-                        match ks.up_rx.try_recv() {
-                            Ok((payload, fin)) => {
-                                if fin {
-                                    ks.uplink_fin_queued = true;
+                    // Drain up to 32 chunks (`<= 1 MiB`) per wakeup while `session.send_stream_data` accepts them,
+                    // stopping immediately with <= 1 parked chunk in `pending_uplink` the instant window/pacing backpressures!
+                    for _ in 0..32 {
+                        if ks.pending_uplink.is_empty() && !ks.uplink_fin_queued {
+                            match ks.up_rx.try_recv() {
+                                Ok((payload, fin)) => {
+                                    if fin {
+                                        ks.uplink_fin_queued = true;
+                                    }
+                                    ks.pending_uplink.push_back((payload, fin));
                                 }
-                                ks.pending_uplink.push_back((payload, fin));
-                            }
-                            Err(mpsc::error::TryRecvError::Empty) => break,
-                            Err(mpsc::error::TryRecvError::Disconnected) => {
-                                ks.uplink_fin_queued = true;
-                                ks.pending_uplink.push_back((Vec::new(), true));
-                                break;
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    ks.uplink_fin_queued = true;
+                                    ks.pending_uplink.push_back((Vec::new(), true));
+                                }
                             }
                         }
-                    }
-
-                    while let Some((mut chunk, fin)) = ks.pending_uplink.pop_front() {
+                        let Some((mut chunk, fin)) = ks.pending_uplink.pop_front() else {
+                            break;
+                        };
                         match session.send_stream_data(now_us, sid, &chunk, fin) {
                             Ok(n) if n == chunk.len() => {
                                 last_activity_us = now_us;
                                 if fin {
                                     ks.uplink_fin_sent = true;
+                                    break;
                                 }
                             }
                             Ok(n) => {
-                                chunk.drain(..n);
+                                if n > 0 {
+                                    last_activity_us = now_us;
+                                    chunk.drain(..n);
+                                }
                                 ks.pending_uplink.push_front((chunk, fin));
                                 break;
                             }
@@ -1138,7 +1239,19 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                     if !pkts.is_empty() {
                         let refs: Vec<(SocketAddr, &[u8])> =
                             pkts.iter().map(|(dst, b)| (*dst, b.as_slice())).collect();
-                        let _ = path_sockets[idx].send_batch(&refs);
+                        match path_sockets[idx].send_batch(&refs) {
+                            Ok(sent) if sent < refs.len() => {
+                                io_counters
+                                    .tx_drop_packets
+                                    .fetch_add((refs.len() - sent) as u64, Ordering::Relaxed);
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                io_counters
+                                    .tx_drop_packets
+                                    .fetch_add(refs.len() as u64, Ordering::Relaxed);
+                            }
+                        }
                     }
                 }
             }
@@ -1146,7 +1259,11 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
 
         if now_us.saturating_sub(last_metrics_us) >= 500_000 {
             last_metrics_us = now_us;
-            let snap = TelemetrySnapshot::from_session(&session, cfg.fec_max_k);
+            let mut snap = TelemetrySnapshot::from_session(&session, cfg.fec_max_k);
+            snap.rx_queue_drops_total = io_counters.rx_queue_drops.load(Ordering::Relaxed);
+            snap.tx_drop_packets_total = io_counters.tx_drop_packets.load(Ordering::Relaxed);
+            snap.relay_auth_failures_total =
+                io_counters.relay_auth_failures.load(Ordering::Relaxed);
             *telemetry.write().await = snap;
         }
     }

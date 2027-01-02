@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-//! **Волок Сервер (`volok-server v0.5.1`)** — Multi-Core CID-Sharded Session Data-Plane,
+//! **Волок Сервер (`volok-server v0.5.2`)** — Multi-Core CID-Sharded Session Data-Plane,
 //! Adaptive ACK-Clocked `StreamWindow` + `StreamSync` Flow Control (bounded per-stream headroom, zero evicted-history freezes),
 //! Lossless Bidirectional Downlink/Uplink TCP Proxy Backpressure, Zero-Wait `0.00 ms` UDP Gaming Fast-Lane,
 //! and Port-Range Multi-Relay Cascade Fan-In Termination.
@@ -26,7 +26,7 @@ use vlk_crypto::{server_accept_handshake_with_psk, StatelessCookieGuard, StaticK
 use vlk_fec::FecConfig;
 use vlk_io_linux::{
     decode_hex_32, encode_hex_32, serve_metrics_http, BatchUdpSocket, HandshakeRateLimiter,
-    LinuxTunDevice, TelemetrySnapshot, TenantIsolator,
+    LinuxTunDevice, RxScratchPool, TelemetrySnapshot, TenantIsolator,
 };
 use vlk_pep::parse_stream_preamble;
 use vlk_transport::{MultipathMode, SessionConfig, TransportSession};
@@ -36,7 +36,7 @@ use vlk_wire::{HandshakeEnvelope, ShortHeader, TcpRecordFramer, WireProfile};
 #[command(
     name = "volok-server",
     version,
-    about = "Волок (Volok v0.5.1) Multi-Core Sharded Wire-Framing + UDP Gaming + Split-TCP Server — Routuber.org"
+    about = "Волок (Volok v0.5.2) Multi-Core Sharded Wire-Framing + UDP Gaming + Split-TCP Server — Routuber.org"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -108,7 +108,7 @@ impl Default for ServerConfig {
             cookie_flood_threshold_per_sec: 100,
             max_sessions: 1024,
             pool_slots: 65_536,
-            session_quota_slots: 4_096,
+            session_quota_slots: 8_192,
             max_streams_per_session: 256,
             fec_max_k: 48,
             fec_flush_deadline_us: 3_000,
@@ -160,7 +160,7 @@ impl TenantSession {
 
         for sid in sids {
             self.rr_stream_cursor = sid.wrapping_add(1);
-            let mut budget_chunks = 4usize;
+            let mut budget_chunks = 64usize;
             while budget_chunks > 0 && self.session.can_accept_stream_data(sid) {
                 budget_chunks -= 1;
                 let Some(relay) = self.relays.get_mut(&sid) else {
@@ -296,6 +296,12 @@ struct WorkerMetrics {
     active_sessions: AtomicU64,
 }
 
+#[derive(Default)]
+struct ServerIoCounters {
+    rx_queue_drops: AtomicU64,
+    tx_drop_packets: AtomicU64,
+}
+
 enum ControlEvent {
     HandshakeUdpBatch(Vec<(usize, SocketAddr, Vec<u8>)>),
     TcpFallbackRaw {
@@ -318,7 +324,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Keygen => {
             let kp = StaticKeypair::generate()?;
-            println!("# Волок (Volok v0.5.1) X25519 Noise_IK Identity — https://routuber.org");
+            println!("# Волок (Volok v0.5.2) X25519 Noise_IK Identity — https://routuber.org");
             println!("private_key_hex = \"{}\"", encode_hex_32(&kp.private));
             println!("public_key_hex  = \"{}\"", encode_hex_32(&kp.public));
         }
@@ -329,7 +335,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..ServerConfig::default()
             };
             println!(
-                "# Волок (Volok v0.5.1) Multi-Core Sharded Server Configuration (Apache-2.0 — Routuber.org)\n# Server Public Key: {}\n{}",
+                "# Волок (Volok v0.5.2) Multi-Core Sharded Server Configuration (Apache-2.0 — Routuber.org)\n# Server Public Key: {}\n{}",
                 encode_hex_32(&kp.public),
                 toml::to_string_pretty(&cfg)?
             );
@@ -406,11 +412,14 @@ fn spawn_udp_ingress_dispatcher(
     worker_txs: Vec<mpsc::Sender<WorkerCommand>>,
     ctrl_tx: mpsc::Sender<ControlEvent>,
     stop_flag: Arc<AtomicBool>,
+    rx_pool: RxScratchPool,
+    io_counters: Arc<ServerIoCounters>,
 ) -> Result<std::thread::JoinHandle<()>, std::io::Error> {
     std::thread::Builder::new()
         .name("volok-srv-rx".to_string())
         .spawn(move || {
             let num_workers = worker_txs.len().max(1);
+            let mut local_stash: Vec<Vec<u8>> = Vec::with_capacity(256);
             while !stop_flag.load(Ordering::Relaxed) {
                 let Ok(ready) = BatchUdpSocket::wait_readable_any(&sockets, 15) else {
                     continue;
@@ -430,15 +439,21 @@ fn spawn_udp_ingress_dispatcher(
                                     .ok()
                                     .and_then(|m| m.get(&path_cid).copied());
                                 if let Some((sid, w_idx, exact_pid)) = route {
-                                    let _ = worker_txs[w_idx % num_workers].try_send(
+                                    let buf = rx_pool.copy_with_local_stash(&mut local_stash, pkt);
+                                    if let Err(mpsc::error::TrySendError::Full(
+                                        WorkerCommand::InboundUdp { datagram, .. },
+                                    )) = worker_txs[w_idx % num_workers].try_send(
                                         WorkerCommand::InboundUdp {
                                             sid,
                                             exact_pid,
                                             sock_idx,
                                             src_addr,
-                                            datagram: pkt.to_vec(),
+                                            datagram: buf,
                                         },
-                                    );
+                                    ) {
+                                        io_counters.rx_queue_drops.fetch_add(1, Ordering::Relaxed);
+                                        local_stash.push(datagram);
+                                    }
                                     return;
                                 }
                             }
@@ -453,7 +468,14 @@ fn spawn_udp_ingress_dispatcher(
                         }
                     }
                     if !handshakes.is_empty() {
-                        let _ = ctrl_tx.try_send(ControlEvent::HandshakeUdpBatch(handshakes));
+                        if let Err(mpsc::error::TrySendError::Full(
+                            ControlEvent::HandshakeUdpBatch(dropped),
+                        )) = ctrl_tx.try_send(ControlEvent::HandshakeUdpBatch(handshakes))
+                        {
+                            io_counters
+                                .rx_queue_drops
+                                .fetch_add(dropped.len() as u64, Ordering::Relaxed);
+                        }
                     }
                     if !got_any {
                         break;
@@ -472,8 +494,12 @@ async fn run_session_worker_shard(
     tun_dev: Option<Arc<LinuxTunDevice>>,
     boot: Instant,
     metrics: Arc<WorkerMetrics>,
+    rx_pool: RxScratchPool,
+    io_counters: Arc<ServerIoCounters>,
 ) {
     let mut sessions: HashMap<u32, TenantSession> = HashMap::new();
+    let mut recycled_bufs: Vec<Vec<u8>> = Vec::with_capacity(256);
+    let dl_notify = Arc::new(tokio::sync::Notify::new());
     let mut last_stat_us = 0u64;
 
     loop {
@@ -485,78 +511,87 @@ async fn run_session_worker_shard(
         let sleep_dur = if sessions.is_empty() {
             Duration::from_millis(25)
         } else if has_active_work {
-            Duration::from_millis(1)
+            Duration::from_micros(400)
         } else {
             Duration::from_millis(10)
         };
 
         let mut first_cmd: Option<WorkerCommand> = None;
-        tokio::select! {
-            maybe_cmd = cmd_rx.recv() => {
-                let Some(c) = maybe_cmd else {
-                    break;
-                };
-                first_cmd = Some(c);
+        if sessions
+            .values()
+            .any(|ts| ts.session.has_ready_paced_work())
+        {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::select! {
+                maybe_cmd = cmd_rx.recv() => {
+                    let Some(c) = maybe_cmd else {
+                        break;
+                    };
+                    first_cmd = Some(c);
+                }
+                () = dl_notify.notified() => {}
+                () = tokio::time::sleep(sleep_dur) => {}
             }
-            () = tokio::time::sleep(sleep_dur) => {}
         }
 
         let now_us = boot.elapsed().as_micros() as u64;
 
-        let process_cmd = |cmd: WorkerCommand, sessions: &mut HashMap<u32, TenantSession>| match cmd
-        {
-            WorkerCommand::RegisterTenant { sid, mut tenant } => {
-                sync_session_cids(sid, worker_idx, &mut tenant, &cid_table);
-                sessions.insert(sid, *tenant);
-            }
-            WorkerCommand::InboundUdp {
-                sid,
-                exact_pid,
-                sock_idx,
-                src_addr,
-                mut datagram,
-            } => {
-                if let Some(ts) = sessions.get_mut(&sid) {
-                    if ts
-                        .session
-                        .on_datagram_in_place(now_us, exact_pid, &mut datagram)
-                        .is_ok()
-                    {
-                        ts.last_seen_us = now_us;
-                        ts.path_remotes.insert(exact_pid, (sock_idx, src_addr));
-                        ts.default_remote = (sock_idx, src_addr);
-                        if ts.session.crypto.epoch() != ts.last_epoch_indexed {
-                            sync_session_cids(sid, worker_idx, ts, &cid_table);
+        let mut process_cmd =
+            |cmd: WorkerCommand, sessions: &mut HashMap<u32, TenantSession>| match cmd {
+                WorkerCommand::RegisterTenant { sid, mut tenant } => {
+                    sync_session_cids(sid, worker_idx, &mut tenant, &cid_table);
+                    sessions.insert(sid, *tenant);
+                }
+                WorkerCommand::InboundUdp {
+                    sid,
+                    exact_pid,
+                    sock_idx,
+                    src_addr,
+                    mut datagram,
+                } => {
+                    if let Some(ts) = sessions.get_mut(&sid) {
+                        if ts
+                            .session
+                            .on_datagram_in_place(now_us, exact_pid, &mut datagram)
+                            .is_ok()
+                        {
+                            ts.last_seen_us = now_us;
+                            ts.path_remotes.insert(exact_pid, (sock_idx, src_addr));
+                            ts.default_remote = (sock_idx, src_addr);
+                            if ts.session.crypto.epoch() != ts.last_epoch_indexed {
+                                sync_session_cids(sid, worker_idx, ts, &cid_table);
+                            }
+                        }
+                    }
+                    recycled_bufs.push(datagram);
+                }
+                WorkerCommand::InboundTcpFallback {
+                    sid,
+                    exact_pid,
+                    mut datagram,
+                    reply_tx,
+                } => {
+                    if let Some(ts) = sessions.get_mut(&sid) {
+                        if ts
+                            .session
+                            .on_datagram_in_place(now_us, exact_pid, &mut datagram)
+                            .is_ok()
+                        {
+                            ts.last_seen_us = now_us;
+                            ts.tcp_fallback_tx = Some(reply_tx);
+                            if ts.session.crypto.epoch() != ts.last_epoch_indexed {
+                                sync_session_cids(sid, worker_idx, ts, &cid_table);
+                            }
                         }
                     }
                 }
-            }
-            WorkerCommand::InboundTcpFallback {
-                sid,
-                exact_pid,
-                mut datagram,
-                reply_tx,
-            } => {
-                if let Some(ts) = sessions.get_mut(&sid) {
-                    if ts
-                        .session
-                        .on_datagram_in_place(now_us, exact_pid, &mut datagram)
-                        .is_ok()
-                    {
-                        ts.last_seen_us = now_us;
-                        ts.tcp_fallback_tx = Some(reply_tx);
-                        if ts.session.crypto.epoch() != ts.last_epoch_indexed {
-                            sync_session_cids(sid, worker_idx, ts, &cid_table);
-                        }
+                WorkerCommand::InboundTunIp { sid, pkt } => {
+                    if let Some(ts) = sessions.get_mut(&sid) {
+                        let _ = ts.session.send_ip_packet(now_us, &pkt);
                     }
                 }
-            }
-            WorkerCommand::InboundTunIp { sid, pkt } => {
-                if let Some(ts) = sessions.get_mut(&sid) {
-                    let _ = ts.session.send_ip_packet(now_us, &pkt);
-                }
-            }
-        };
+            };
 
         if let Some(c) = first_cmd {
             process_cmd(c, &mut sessions);
@@ -567,6 +602,7 @@ async fn run_session_worker_shard(
             };
             process_cmd(c, &mut sessions);
         }
+        rx_pool.recycle_batch(&mut recycled_bufs);
 
         // Reap idle sessions (> 90s)
         sessions.retain(|&sid, ts| {
@@ -631,7 +667,7 @@ async fn run_session_worker_shard(
                         break;
                     }
 
-                    let Some((chunk, fin)) = ts.session.recv_stream_data(stream_id, 16_384) else {
+                    let Some((chunk, fin)) = ts.session.recv_stream_data(stream_id, 32_768) else {
                         break;
                     };
                     if chunk.is_empty() && !fin {
@@ -682,7 +718,8 @@ async fn run_session_worker_shard(
                                     pending_uplink.push_back(rem);
                                 }
                             }
-                            let (d_tx, d_rx) = mpsc::channel::<DownlinkChunk>(16);
+                            let (d_tx, d_rx) = mpsc::channel::<DownlinkChunk>(64);
+                            let dl_wake = Arc::clone(&dl_notify);
                             tokio::spawn(async move {
                                 if let Ok(mut tcp) = TcpStream::connect(target_addr).await {
                                     let _ = tcp.set_nodelay(true);
@@ -696,7 +733,7 @@ async fn run_session_worker_shard(
                                         let _ = w_half.shutdown().await;
                                     };
                                     let reader = async {
-                                        let mut rbuf = [0u8; 16_384];
+                                        let mut rbuf = vec![0u8; 32_768];
                                         loop {
                                             match r_half.read(&mut rbuf).await {
                                                 Ok(0) | Err(_) => {
@@ -719,6 +756,7 @@ async fn run_session_worker_shard(
                                                     {
                                                         break;
                                                     }
+                                                    dl_wake.notify_one();
                                                 }
                                             }
                                         }
@@ -788,7 +826,19 @@ async fn run_session_worker_shard(
             if !batch.is_empty() {
                 let refs: Vec<(SocketAddr, &[u8])> =
                     batch.iter().map(|(a, b)| (*a, b.as_slice())).collect();
-                let _ = sockets[s_idx].send_batch(&refs);
+                match sockets[s_idx].send_batch(&refs) {
+                    Ok(sent) if sent < refs.len() => {
+                        io_counters
+                            .tx_drop_packets
+                            .fetch_add((refs.len() - sent) as u64, Ordering::Relaxed);
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        io_counters
+                            .tx_drop_packets
+                            .fetch_add(refs.len() as u64, Ordering::Relaxed);
+                    }
+                }
             }
         }
 
@@ -921,10 +971,12 @@ async fn run_server(cfg: ServerConfig, ephemeral: bool) -> Result<(), Box<dyn st
     )));
     let boot = Instant::now();
 
+    let rx_scratch_pool = RxScratchPool::new(512, 4096);
+    let io_counters = Arc::new(ServerIoCounters::default());
     let mut worker_txs = Vec::with_capacity(num_workers);
     let mut worker_metrics = Vec::with_capacity(num_workers);
     for w_idx in 0..num_workers {
-        let (w_tx, w_rx) = mpsc::channel::<WorkerCommand>(2048);
+        let (w_tx, w_rx) = mpsc::channel::<WorkerCommand>(4096);
         let mut cloned_socks = Vec::with_capacity(sockets.len());
         for s in &sockets {
             cloned_socks.push(s.try_clone_batch()?);
@@ -941,6 +993,8 @@ async fn run_server(cfg: ServerConfig, ephemeral: bool) -> Result<(), Box<dyn st
             tun_dev.clone(),
             boot,
             wm,
+            rx_scratch_pool.clone(),
+            Arc::clone(&io_counters),
         ));
     }
 
@@ -956,6 +1010,8 @@ async fn run_server(cfg: ServerConfig, ephemeral: bool) -> Result<(), Box<dyn st
         worker_txs.clone(),
         ctrl_tx.clone(),
         Arc::clone(&stop_flag),
+        rx_scratch_pool,
+        Arc::clone(&io_counters),
     )?;
 
     if let Some(tcp_listen_addr) = cfg.tcp_fallback_listen {
@@ -1129,7 +1185,7 @@ async fn run_server(cfg: ServerConfig, ephemeral: bool) -> Result<(), Box<dyn st
                     let scfg = SessionConfig {
                         active_paths: 3,
                         max_streams: cfg.max_streams_per_session,
-                        initial_bw_bps: 6_250_000,
+                        initial_bw_bps: 12_500_000,
                         enable_sizing_probes: true,
                         enable_gaming_fast_lane: cfg.enable_gaming_fast_lane,
                         gaming_fast_lane_max_bytes_per_sec: 128_000,
@@ -1144,6 +1200,7 @@ async fn run_server(cfg: ServerConfig, ephemeral: bool) -> Result<(), Box<dyn st
                     let quota = SessionQuota::new(cfg.session_quota_slots);
                     let mut tsess = TransportSession::new(scfg, pool.clone(), quota, srv_crypto);
                     tsess.set_multipath_mode(cfg.multipath_mode);
+                    tsess.multipath.disable_proactive_port_hops();
 
                     let reply = HandshakeEnvelope::ServerHandshake {
                         dcid: scid,
@@ -1284,10 +1341,15 @@ async fn run_server(cfg: ServerConfig, ephemeral: bool) -> Result<(), Box<dyn st
                         .and_then(|iso| iso.lookup_session_by_dst_ip(dst));
                     if let Some(sid) = target_sid {
                         let w_idx = (sid as usize) % num_workers;
-                        let _ = worker_txs[w_idx].try_send(WorkerCommand::InboundTunIp {
-                            sid,
-                            pkt: tun_buf[..n].to_vec(),
-                        });
+                        if worker_txs[w_idx]
+                            .try_send(WorkerCommand::InboundTunIp {
+                                sid,
+                                pkt: tun_buf[..n].to_vec(),
+                            })
+                            .is_err()
+                        {
+                            io_counters.rx_queue_drops.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -1318,6 +1380,8 @@ async fn run_server(cfg: ServerConfig, ephemeral: bool) -> Result<(), Box<dyn st
                 .map(|m| m.arq_repairs.load(Ordering::Relaxed))
                 .sum();
             guard.buf_pool_used_slots = pool.in_flight_slots();
+            guard.rx_queue_drops_total = io_counters.rx_queue_drops.load(Ordering::Relaxed);
+            guard.tx_drop_packets_total = io_counters.tx_drop_packets.load(Ordering::Relaxed);
         }
     }
 
@@ -1336,7 +1400,7 @@ mod tests {
         let s = toml::to_string_pretty(&cfg).unwrap();
         let parsed: ServerConfig = toml::from_str(&s).unwrap();
         assert_eq!(parsed.listen_port_range, Some((4430, 4437)));
-        assert_eq!(parsed.session_quota_slots, 4_096);
+        assert_eq!(parsed.session_quota_slots, 8_192);
         assert!(parsed.avoid_mod16_lengths);
     }
 }

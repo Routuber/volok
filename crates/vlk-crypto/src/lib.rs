@@ -752,7 +752,7 @@ impl SessionCrypto {
         let aad = hdr.encode_unmasked();
 
         let base_wire = SHORT_HEADER_LEN + plaintext.len() + AEAD_TAG_LEN;
-        let extra_pad = if self.avoid_mod16_lengths && (base_wire % 16 == 0) {
+        let extra_pad = if self.avoid_mod16_lengths && base_wire.is_multiple_of(16) {
             1 + ((pkt_num as usize) % 3)
         } else {
             0

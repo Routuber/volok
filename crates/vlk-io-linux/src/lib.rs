@@ -324,6 +324,77 @@ impl TunnelVisionGuard {
     }
 }
 
+/// Cross-thread zero-allocation UDP receive buffer pool (`2048 B` pre-sized `Vec<u8>` slabs)
+/// shared between dedicated `recvmmsg` ingress threads (`volok-udp-rx`, `volok-srv-rx`) and
+/// session worker threads using amortized batched lock acquisitions (`take_batch` / `recycle_batch`).
+#[derive(Clone)]
+pub struct RxScratchPool {
+    free: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    max_retained: usize,
+}
+
+impl RxScratchPool {
+    pub fn new(initial_prewarm: usize, max_retained: usize) -> Self {
+        let cap = max_retained.max(initial_prewarm).max(16);
+        let mut bufs = Vec::with_capacity(cap);
+        for _ in 0..initial_prewarm.min(cap) {
+            bufs.push(Vec::with_capacity(MAX_WIRE_DGRAM));
+        }
+        Self {
+            free: Arc::new(std::sync::Mutex::new(bufs)),
+            max_retained: cap,
+        }
+    }
+
+    /// Moves up to `want` recycled `Vec<u8>` buffers into `local_stash` under a single mutex lock.
+    pub fn take_batch(&self, local_stash: &mut Vec<Vec<u8>>, want: usize) {
+        if let Ok(mut guard) = self.free.lock() {
+            let take = guard.len().min(want);
+            if take > 0 {
+                let split_at = guard.len() - take;
+                local_stash.extend(guard.drain(split_at..));
+            }
+        }
+    }
+
+    /// Pops a pre-allocated buffer from `local_stash` (refilling from the shared pool in a batch of 64 if empty)
+    /// and copies `payload` into it without per-packet heap allocation.
+    #[inline]
+    pub fn copy_with_local_stash(&self, local_stash: &mut Vec<Vec<u8>>, payload: &[u8]) -> Vec<u8> {
+        if local_stash.is_empty() {
+            self.take_batch(local_stash, 64);
+        }
+        let mut buf = local_stash
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(MAX_WIRE_DGRAM.max(payload.len())));
+        buf.clear();
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    /// Returns a batch of consumed datagram buffers to the shared pool under a single mutex lock.
+    pub fn recycle_batch(&self, consumed: &mut Vec<Vec<u8>>) {
+        if consumed.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.free.lock() {
+            for mut b in consumed.drain(..) {
+                if guard.len() < self.max_retained && b.capacity() >= 512 && b.capacity() <= 4096 {
+                    b.clear();
+                    guard.push(b);
+                }
+            }
+        } else {
+            consumed.clear();
+        }
+    }
+
+    #[inline]
+    pub fn available_buffers(&self) -> usize {
+        self.free.lock().map_or(0, |g| g.len())
+    }
+}
+
 #[cfg(target_os = "linux")]
 thread_local! {
     static RX_ARENA: std::cell::RefCell<Vec<[u8; MAX_WIRE_DGRAM]>> =
@@ -764,6 +835,9 @@ pub struct TelemetrySnapshot {
     pub sizing_max_safe_bytes: u16,
     pub buf_pool_used_slots: usize,
     pub buf_leaked_slots: usize,
+    pub rx_queue_drops_total: u64,
+    pub tx_drop_packets_total: u64,
+    pub relay_auth_failures_total: u64,
 }
 
 impl TelemetrySnapshot {
@@ -790,6 +864,9 @@ impl TelemetrySnapshot {
             sizing_max_safe_bytes: session.sizing.max_safe_udp_payload(),
             buf_pool_used_slots: session.pool().in_flight_slots(),
             buf_leaked_slots: 0,
+            rx_queue_drops_total: 0,
+            tx_drop_packets_total: 0,
+            relay_auth_failures_total: 0,
         }
     }
 }
@@ -899,6 +976,27 @@ pub fn render_prometheus_metrics(snap: &TelemetrySnapshot) -> String {
          vlk_buf_leaked_slots {}",
         snap.buf_leaked_slots
     );
+    let _ = writeln!(
+        out,
+        "# HELP volok_rx_queue_drops_total Datagrams dropped due to full internal ingress-to-worker queue\n\
+         # TYPE volok_rx_queue_drops_total counter\n\
+         volok_rx_queue_drops_total {}",
+        snap.rx_queue_drops_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP volok_tx_drop_packets_total Outbound UDP datagrams dropped on partial sendmmsg or socket EAGAIN\n\
+         # TYPE volok_tx_drop_packets_total counter\n\
+         volok_tx_drop_packets_total {}",
+        snap.tx_drop_packets_total
+    );
+    let _ = writeln!(
+        out,
+        "# HELP volok_relay_auth_failures_total Packets rejected by RelayEnvelope v2 GMAC authentication or anti-replay\n\
+         # TYPE volok_relay_auth_failures_total counter\n\
+         volok_relay_auth_failures_total {}",
+        snap.relay_auth_failures_total
+    );
     out
 }
 
@@ -955,8 +1053,8 @@ impl Default for CascadeRelayConfig {
             downstream_relay_token: None,
             upstream_relay_token: None,
             upstream_flow_quota_hop: true,
-            upstream_hop_packet_limit: 16,
-            upstream_hop_byte_limit: 12_288,
+            upstream_hop_packet_limit: 16_384,
+            upstream_hop_byte_limit: 16 * 1024 * 1024,
             upstream_silence_failover_us: 450_000,
             flow_idle_timeout_us: 90_000_000,
             max_flows: 8_192,
@@ -993,6 +1091,7 @@ pub struct LiveCascadeRelay {
     pub blocked_unauthorized_probes: u64,
     pub upstream_port_hops: u64,
     pub upstream_next_hop_failovers: u64,
+    pub tx_drop_packets: u64,
 }
 
 impl LiveCascadeRelay {
@@ -1018,6 +1117,7 @@ impl LiveCascadeRelay {
             blocked_unauthorized_probes: 0,
             upstream_port_hops: 0,
             upstream_next_hop_failovers: 0,
+            tx_drop_packets: 0,
         }
     }
 
@@ -1035,13 +1135,61 @@ impl LiveCascadeRelay {
         self.flows.len()
     }
 
+    /// Blocks inside kernel `libc::poll` across all downstream listener sockets AND all active/retiring
+    /// upstream flow sockets simultaneously, waking in microseconds on either uplink or downlink bursts!
+    #[cfg(target_os = "linux")]
+    pub fn wait_any_readable(
+        &self,
+        downstream_sockets: &[BatchUdpSocket],
+        timeout_ms: i32,
+    ) -> io::Result<bool> {
+        let cap = downstream_sockets.len() + self.flows.len() * 2;
+        if cap == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms.max(1) as u64));
+            return Ok(false);
+        }
+        let mut pfds = Vec::with_capacity(cap);
+        for s in downstream_sockets {
+            pfds.push(libc::pollfd {
+                fd: s.inner.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        for f in self.flows.values() {
+            pfds.push(libc::pollfd {
+                fd: f.active_sock.inner.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            if let Some((ref rs, _)) = f.retiring_sock {
+                pfds.push(libc::pollfd {
+                    fd: rs.inner.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+        }
+        // SAFETY: `pfds` is a live contiguous `pollfd` array referencing valid open UDP descriptors
+        // owned by `downstream_sockets` and `self.flows` for the duration of this synchronous `poll` call.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        Ok(rc > 0)
+    }
+
     fn bind_upstream_for(hop: SocketAddr) -> Result<BatchUdpSocket, IoLinuxError> {
         let bind_any: SocketAddr = if hop.is_ipv4() {
             SocketAddr::from(([0, 0, 0, 0], 0))
         } else {
             SocketAddr::from(([0u16; 8], 0))
         };
-        BatchUdpSocket::bind(bind_any, 1_048_576)
+        BatchUdpSocket::bind(bind_any, 4 * 1024 * 1024)
     }
 
     fn target_upstream_addr(&self, hop_idx: usize, port_offset: u16) -> SocketAddr {
@@ -1175,7 +1323,16 @@ impl LiveCascadeRelay {
                     .port()
                     .saturating_add(flow.upstream_port_offset % span),
             );
-            flow.active_sock.send_batch(&[(dst, out_slice)])?;
+            match flow.active_sock.send_batch(&[(dst, out_slice)]) {
+                Ok(1) => {}
+                Ok(_) => {
+                    self.tx_drop_packets += 1;
+                }
+                Err(e) => {
+                    self.tx_drop_packets += 1;
+                    return Err(IoLinuxError::Io(e));
+                }
+            }
             flow.pkts_on_upstream_tuple += 1;
             flow.bytes_on_upstream_tuple += out_slice.len() as u64;
             flow.tx_since_last_upstream_rx = flow.tx_since_last_upstream_rx.saturating_add(1);
@@ -1218,10 +1375,12 @@ impl LiveCascadeRelay {
             let ds_idx = flow.downstream_sock_idx;
             let cli_addr = flow.client_addr;
 
+            let mut down_auth_fails = 0u64;
             let mut process_up_pkt = |up_pkt: &mut [u8]| {
                 saw_upstream_rx = true;
                 let inner: &[u8] = if let Some(u_auth) = u_auth_ref {
                     let Ok(unwrapped) = u_auth.unwrap(up_pkt) else {
+                        down_auth_fails += 1;
                         return;
                     };
                     unwrapped
@@ -1243,13 +1402,30 @@ impl LiveCascadeRelay {
                 replies.push((ds_idx, cli_addr, out_pkt));
             };
 
-            let _ = flow
-                .active_sock
-                .recv_batch_in_place(32, |_, pkt| process_up_pkt(pkt));
+            for _ in 0..8 {
+                let Ok(got) = flow
+                    .active_sock
+                    .recv_batch_in_place(64, |_, pkt| process_up_pkt(pkt))
+                else {
+                    break;
+                };
+                if got < 64 {
+                    break;
+                }
+            }
             if let Some((ref ret_s, _)) = flow.retiring_sock {
-                let _ = ret_s.recv_batch_in_place(16, |_, pkt| process_up_pkt(pkt));
+                for _ in 0..4 {
+                    let Ok(got) = ret_s.recv_batch_in_place(32, |_, pkt| process_up_pkt(pkt))
+                    else {
+                        break;
+                    };
+                    if got < 32 {
+                        break;
+                    }
+                }
             }
 
+            self.blocked_unauthorized_probes += down_auth_fails;
             if saw_upstream_rx {
                 flow.last_upstream_rx_us = now_us;
                 flow.last_seen_us = now_us;
@@ -1261,7 +1437,7 @@ impl LiveCascadeRelay {
     }
 }
 
-/// Native Linux / OpenWrt Kernel TCP Transparent Listener (`TPROXY` / `REDIRECT` mode for `Volok v0.5.1`).
+/// Native Linux / OpenWrt Kernel TCP Transparent Listener (`TPROXY` / `REDIRECT` mode for `Volok v0.5.2`).
 /// Terminates LAN TCP connections directly in the Linux kernel TCP stack (`IP_TRANSPARENT` / `SO_ORIGINAL_DST`)
 /// and streams payload bytes straight into multiplexed `TransportSession` streams without virtual L3 packetization.
 pub struct KernelTcpProxy {
@@ -1402,7 +1578,7 @@ impl KernelTcpProxy {
         tproxy_table: u32,
     ) -> String {
         format!(
-            "# OpenWrt fw4 / Linux nftables Kernel TCP TPROXY configuration for Volok v0.5.1 (Routuber.org)\n             ip rule add fwmark 0x{tproxy_fwmark:x} lookup {tproxy_table} priority 95\n             ip route replace local 0.0.0.0/0 dev lo table {tproxy_table}\n             nft add table inet volok_tproxy\n             nft 'add chain inet volok_tproxy prerouting {{ type filter hook prerouting priority mangle; policy accept; }}'\n             nft 'add rule inet volok_tproxy prerouting iifname \"{lan_if}\" ip daddr {{ 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }} return'\n             nft 'add rule inet volok_tproxy prerouting iifname \"{lan_if}\" meta l4proto tcp tproxy to :{listen_port} meta mark set 0x{tproxy_fwmark:x} accept'"
+            "# OpenWrt fw4 / Linux nftables Kernel TCP TPROXY configuration for Volok v0.5.2 (Routuber.org)\n             ip rule add fwmark 0x{tproxy_fwmark:x} lookup {tproxy_table} priority 95\n             ip route replace local 0.0.0.0/0 dev lo table {tproxy_table}\n             nft add table inet volok_tproxy\n             nft 'add chain inet volok_tproxy prerouting {{ type filter hook prerouting priority mangle; policy accept; }}'\n             nft 'add rule inet volok_tproxy prerouting iifname \"{lan_if}\" ip daddr {{ 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }} return'\n             nft 'add rule inet volok_tproxy prerouting iifname \"{lan_if}\" meta l4proto tcp tproxy to :{listen_port} meta mark set 0x{tproxy_fwmark:x} accept'"
         )
     }
 }
@@ -1587,10 +1763,27 @@ mod tests {
             sizing_max_safe_bytes: 1380,
             buf_pool_used_slots: 12,
             buf_leaked_slots: 0,
+            rx_queue_drops_total: 3,
+            tx_drop_packets_total: 1,
+            relay_auth_failures_total: 7,
         };
         let prom = render_prometheus_metrics(&snap);
         assert!(prom.contains("volok_gaming_fastlane_recovered_total 37"));
         assert!(prom.contains("volok_proactive_port_hops_total 9"));
         assert!(prom.contains("vlk_buf_leaked_slots 0"));
+        assert!(prom.contains("volok_rx_queue_drops_total 3"));
+        assert!(prom.contains("volok_tx_drop_packets_total 1"));
+        assert!(prom.contains("volok_relay_auth_failures_total 7"));
+
+        let scratch_pool = RxScratchPool::new(16, 64);
+        let mut stash = Vec::new();
+        let mut used = Vec::new();
+        for i in 0..24u8 {
+            let b = scratch_pool.copy_with_local_stash(&mut stash, &[i; 512]);
+            assert_eq!(b.len(), 512);
+            used.push(b);
+        }
+        scratch_pool.recycle_batch(&mut used);
+        assert!(scratch_pool.available_buffers() >= 24);
     }
 }
