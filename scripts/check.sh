@@ -12,7 +12,7 @@ cargo test --workspace --release
 echo "==> [4/5] Building release daemon binaries (volok-server, volok-relay, volok-client)..."
 cargo build --workspace --bins --release
 
-echo "==> [5/5] Running 32-Gate Smart-Multipath, TBF-Skew, RelayGMACv2, TPROXY & Gaming Soak Suite..."
-cargo run --release -p volok-soak-runner -- --all --json-out /tmp/volok_v051_bench.json
+echo "==> [5/5] Running 40-Gate Smart-Multipath, TBF-Skew, RelayGMACv2, TPROXY, Cudy-RTT & Gaming Soak Suite..."
+cargo run --release -p volok-soak-runner -- --all --json-out /tmp/volok_v053_bench.json
 
-echo "==> ALL VOLOK v0.5.1 QUALITY & PERFORMANCE GATES (32/32) PASSED."
+echo "==> ALL VOLOK v0.5.3 QUALITY & PERFORMANCE GATES (44/44) PASSED."

@@ -340,9 +340,10 @@ fn spawn_dedicated_udp_rx_worker(
     shared_table: Arc<StdRwLock<Vec<RxSocketEntry>>>,
     gen_counter: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
-    tx_to_dataplane: mpsc::Sender<Vec<(u8, Vec<u8>)>>,
+    tx_to_dataplane: mpsc::Sender<Vec<(u8, u64, Vec<u8>)>>,
     rx_pool: RxScratchPool,
     io_counters: Arc<ClientIoCounters>,
+    boot: Instant,
 ) -> Result<std::thread::JoinHandle<()>, std::io::Error> {
     std::thread::Builder::new()
         .name("volok-udp-rx".to_string())
@@ -381,17 +382,18 @@ fn spawn_dedicated_udp_rx_worker(
                 // Drain up to 4 consecutive `recvmmsg` rounds across all ready sockets so kernel
                 // `SO_RCVBUF` never overflows during 4-relay BDP arrival bursts.
                 for _ in 0..4 {
-                    let mut batch_out: Vec<(u8, Vec<u8>)> = Vec::new();
+                    let mut batch_out: Vec<(u8, u64, Vec<u8>)> = Vec::new();
                     let mut drained_any = false;
                     for (idx, sock) in poll_sockets.iter().enumerate() {
                         let pid = poll_pids.get(idx).copied().unwrap_or(idx as u8);
                         let auth = auths.get(idx).and_then(|a| a.as_ref());
+                        let sock_ts_us = boot.elapsed().as_micros() as u64;
                         if let Ok(got) = sock.recv_batch_in_place(64, |_, pkt| {
                             if let Some(a) = auth {
                                 if let Ok(unwrapped) = a.unwrap(pkt) {
                                     let buf =
                                         rx_pool.copy_with_local_stash(&mut local_stash, unwrapped);
-                                    batch_out.push((pid, buf));
+                                    batch_out.push((pid, sock_ts_us, buf));
                                 } else {
                                     io_counters
                                         .relay_auth_failures
@@ -399,7 +401,7 @@ fn spawn_dedicated_udp_rx_worker(
                                 }
                             } else {
                                 let buf = rx_pool.copy_with_local_stash(&mut local_stash, pkt);
-                                batch_out.push((pid, buf));
+                                batch_out.push((pid, sock_ts_us, buf));
                             }
                         }) {
                             if got > 0 {
@@ -415,7 +417,7 @@ fn spawn_dedicated_udp_rx_worker(
                                     .rx_queue_drops
                                     .fetch_add(dropped_batch.len() as u64, Ordering::Relaxed);
                                 let mut ret: Vec<Vec<u8>> =
-                                    dropped_batch.into_iter().map(|(_, b)| b).collect();
+                                    dropped_batch.into_iter().map(|(_, _, b)| b).collect();
                                 rx_pool.recycle_batch(&mut ret);
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => return,
@@ -731,6 +733,7 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
         enable_gaming_fast_lane: cfg.enable_gaming_fast_lane,
         gaming_fast_lane_max_bytes_per_sec: 128_000,
         fec: FecConfig {
+            history_blocks: 256,
             rx_window_blocks: 256,
             nack_grace_us: 15_000,
             max_k: cfg.fec_max_k,
@@ -834,11 +837,13 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                         }
                     }
                 });
+                let down_wake = Arc::clone(&up_notify_acc);
                 tokio::spawn(async move {
                     while let Some((chunk, fin)) = down_rx.recv().await {
                         if !chunk.is_empty() && w_half.write_all(&chunk).await.is_err() {
                             break;
                         }
+                        down_wake.notify_one();
                         if fin {
                             let _ = w_half.shutdown().await;
                             break;
@@ -865,7 +870,7 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
     let shared_rx_table = Arc::new(StdRwLock::new(Vec::new()));
     let rx_table_gen = Arc::new(AtomicU64::new(0));
     let rx_stop_flag = Arc::new(AtomicBool::new(false));
-    let (udp_rx_tx, mut udp_rx_rx) = mpsc::channel::<Vec<(u8, Vec<u8>)>>(512);
+    let (udp_rx_tx, mut udp_rx_rx) = mpsc::channel::<Vec<(u8, u64, Vec<u8>)>>(512);
     let mut retiring_sockets: Vec<(u8, BatchUdpSocket, Option<RelayAuthenticator>, u64)> =
         Vec::new();
     let mut rx_worker_handle = None;
@@ -884,6 +889,7 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
             udp_rx_tx,
             rx_scratch_pool.clone(),
             Arc::clone(&io_counters),
+            boot,
         )?);
         info!("Spawned dedicated Core #1 volok-udp-rx OS thread (poll + RxScratchPool + AES-128-GMAC-64)");
     } else {
@@ -922,7 +928,13 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
             Duration::from_millis(15)
         };
 
-        let mut first_udp_batch: Option<Vec<(u8, Vec<u8>)>> = None;
+        session.refill_pacing(now_pre);
+        let has_ready_ktcp_uplink = ktcp_streams.iter().any(|(&sid, ks)| {
+            (!ks.pending_uplink.is_empty() || !ks.up_rx.is_empty())
+                && session.has_ready_uplink_pull_slot(sid)
+        });
+        let ready_paced_or_ktcp = session.has_ready_paced_work() || has_ready_ktcp_uplink;
+        let mut first_udp_batch: Option<Vec<(u8, u64, Vec<u8>)>> = None;
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 info!("Shutting down Volok client cleanly (Routuber.org)");
@@ -950,11 +962,11 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                 first_udp_batch = maybe_batch;
             }
             () = ktcp_up_notify.notified() => {}
-            () = tokio::task::yield_now(), if session.has_ready_paced_work() => {}
-            () = tokio::time::sleep(housekeep_dur), if !session.has_ready_paced_work() => {}
+            () = tokio::task::yield_now(), if ready_paced_or_ktcp => {}
+            () = tokio::time::sleep(housekeep_dur), if !ready_paced_or_ktcp => {}
         }
 
-        let now_us = boot.elapsed().as_micros() as u64;
+        let mut now_us = boot.elapsed().as_micros() as u64;
 
         // 1 Hz automatic config mtime poll
         if now_us.saturating_sub(last_cfg_poll_us) >= 1_000_000 {
@@ -998,26 +1010,38 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                 }
             }
         } else {
+            let rx_slice_start_us = boot.elapsed().as_micros() as u64;
             if let Some(batch) = first_udp_batch {
-                for (pid, mut pkt) in batch {
-                    if session.on_datagram_in_place(now_us, pid, &mut pkt).is_ok() {
+                for (pid, rx_ts_us, mut pkt) in batch {
+                    let pkt_ts = rx_ts_us.max(now_us.saturating_sub(500_000));
+                    if session.on_datagram_in_place(pkt_ts, pid, &mut pkt).is_ok() {
                         cascade_pool.record_rx_on_path(pid);
                     }
                     rx_recycle_vec.push(pkt);
                 }
             }
-            for _ in 0..256 {
+            // Bound single-turn RX drain to <= 48 batches or <= 3.5 ms so TX pacing & ACKs never stall on Cortex-A53!
+            for step_i in 0..48 {
+                if step_i > 0
+                    && (boot.elapsed().as_micros() as u64).saturating_sub(rx_slice_start_us)
+                        >= 3_500
+                {
+                    break;
+                }
                 let Ok(more_batch) = udp_rx_rx.try_recv() else {
                     break;
                 };
-                for (pid, mut pkt) in more_batch {
-                    if session.on_datagram_in_place(now_us, pid, &mut pkt).is_ok() {
+                for (pid, rx_ts_us, mut pkt) in more_batch {
+                    let pkt_ts = rx_ts_us.max(now_us.saturating_sub(500_000));
+                    if session.on_datagram_in_place(pkt_ts, pid, &mut pkt).is_ok() {
                         cascade_pool.record_rx_on_path(pid);
                     }
                     rx_recycle_vec.push(pkt);
                 }
             }
             rx_scratch_pool.recycle_batch(&mut rx_recycle_vec);
+            now_us = boot.elapsed().as_micros() as u64;
+            session.advance_clock(now_us);
 
             let mut sockets_mutated = false;
             let mut need_group_sync = false;
@@ -1131,9 +1155,16 @@ async fn run_client(config_path: &Path) -> Result<(), Box<dyn std::error::Error>
                 let sid = ktcp_ids[(start_pos + offset) % ktcp_ids.len()];
                 ktcp_rr_cursor = sid.wrapping_add(1);
                 if let Some(ks) = ktcp_streams.get_mut(&sid) {
-                    // Drain up to 32 chunks (`<= 1 MiB`) per wakeup while `session.send_stream_data` accepts them,
-                    // stopping immediately with <= 1 parked chunk in `pending_uplink` the instant window/pacing backpressures!
-                    for _ in 0..32 {
+                    // Pace kernel TCP uplink strictly by `session.can_accept_stream_data(sid)` (`cwnd` + BDP queue cap)
+                    // while allowing immediate `< 16 KiB` stream preambles/headers and 0-byte half-close `FIN`s!
+                    for _ in 0..24 {
+                        let only_fin_parked = ks
+                            .pending_uplink
+                            .front()
+                            .is_some_and(|(b, f)| b.is_empty() && *f);
+                        if !only_fin_parked && !session.can_accept_stream_data(sid) {
+                            break;
+                        }
                         if ks.pending_uplink.is_empty() && !ks.uplink_fin_queued {
                             match ks.up_rx.try_recv() {
                                 Ok((payload, fin)) => {

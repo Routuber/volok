@@ -53,7 +53,7 @@ impl Default for FecConfig {
             loss_safety_alpha: 1.25,
             burst_beta: 1.0,
             max_redundancy_ratio: 0.38,
-            history_blocks: 192,
+            history_blocks: 256,
             rx_window_blocks: 256,
             nack_grace_us: 10_000,
         }
@@ -686,6 +686,11 @@ impl AdaptiveFecDecoder {
 
     /// Returns the lowest `block_id` still awaiting completion in the receive window,
     /// allowing the sender to prune older completed blocks from `AdaptiveFecEncoder::history`.
+    #[inline]
+    pub fn highest_seen_block_id(&self) -> u32 {
+        self.highest_block_id
+    }
+
     pub fn min_incomplete_block_id(&self) -> u32 {
         for (&bid, blk) in &self.blocks {
             if !blk.completed {
@@ -1132,8 +1137,11 @@ pub struct GamingTxDispatch {
     pub systematic: Frame,
     /// When true, also send an identical systematic clone on a secondary active path (`1+1` multipath redundancy).
     pub clone_on_secondary_path: bool,
-    /// Optional trailing sliding-window XOR micro-parity (`Frame::GamingParity`) sent on secondary path.
+    /// Optional trailing sliding-window XOR micro-parity (`Frame::GamingParity`) sent on secondary/tertiary path.
     pub trailing_parity: Option<Frame>,
+    /// Optional staggered `W = 3` diagonal XOR micro-parity for compact (`<= 320 B`) real-time VoIP/command frames
+    /// under heavy/handover loss (`>= 5%`), enabling iterative multi-pass recovery of consecutive burst drops.
+    pub diagonal_parity: Option<Frame>,
 }
 
 /// Zero-Wait (`0.00 ms` hold) Sliding-Window Convolutional XOR Micro-FEC Transmitter for competitive UDP games
@@ -1228,6 +1236,36 @@ impl GamingFecTx {
             })
         });
 
+        let diagonal_parity =
+            if effective_loss >= 0.05 && pkt.len() <= 320 && self.recent.len() >= 3 {
+                let start_idx = self.recent.len() - 3;
+                let slice_entries: Vec<&(u32, Vec<u8>)> =
+                    self.recent.iter().skip(start_idx).collect();
+                if slice_entries
+                    .windows(2)
+                    .all(|pair| pair[1].0 == pair[0].0.wrapping_add(1))
+                {
+                    if let Some(max_len) = slice_entries.iter().map(|(_, b)| b.len()).max() {
+                        let mut xor_buf = vec![0u8; max_len];
+                        for (_, b) in &slice_entries {
+                            simd_xor_accumulate(&mut xor_buf, b);
+                        }
+                        self.total_gaming_parities_sent += 1;
+                        Some(Frame::GamingParity {
+                            end_seq: seq,
+                            window: 3,
+                            parity_data: xor_buf,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
         GamingTxDispatch {
             seq,
             systematic: Frame::GamingData {
@@ -1236,6 +1274,7 @@ impl GamingFecTx {
             },
             clone_on_secondary_path,
             trailing_parity,
+            diagonal_parity,
         }
     }
 }
@@ -1362,7 +1401,7 @@ impl GamingFecRx {
         if !(2..=8).contains(&window) || end_seq < u32::from(window) {
             return Vec::new();
         }
-        if self.pending_parities.len() >= 16 {
+        if self.pending_parities.len() >= 24 {
             self.pending_parities.pop_front();
         }
         self.pending_parities

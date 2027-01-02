@@ -173,7 +173,7 @@ impl BbrPacer {
 
     #[inline]
     pub fn is_queue_inflated_with_spread(&self, rtt_spread_us: u64) -> bool {
-        let base = self.min_rtt_us.saturating_add(rtt_spread_us * 3 / 4);
+        let base = self.min_rtt_us.saturating_add(rtt_spread_us / 2);
         self.latest_rtt_us > (base * 130 / 100) + 8_000
     }
 
@@ -207,21 +207,33 @@ impl BbrPacer {
         }
     }
 
-    pub fn on_ack(&mut self, now_us: u64, rtt_sample_us: Option<u64>, peer_delivered_bytes: u64) {
-        if let Some(rtt) = rtt_sample_us {
-            let clean = rtt.max(50);
-            if self.has_rtt_sample {
-                self.latest_rtt_us = (self.latest_rtt_us * 3 + clean) / 4;
-                if clean < self.min_rtt_us {
-                    self.min_rtt_us = clean;
-                } else {
-                    self.min_rtt_us = (self.min_rtt_us * 995 + clean * 5) / 1000;
-                }
+    /// RFC 9002 §5.3 RTT update: `min_rtt` is updated strictly from `raw_rtt_us` (never subtracting
+    /// `ack_delay`), while `latest_rtt_us` uses `adjusted_rtt_us` (`>= min_rtt_us`).
+    pub fn on_rfc9002_rtt_pair(&mut self, raw_rtt_us: u64, adjusted_rtt_us: u64) {
+        let clean_raw = raw_rtt_us.max(50);
+        if self.has_rtt_sample {
+            if clean_raw < self.min_rtt_us {
+                self.min_rtt_us = clean_raw;
             } else {
-                self.has_rtt_sample = true;
-                self.min_rtt_us = clean;
-                self.latest_rtt_us = clean;
+                self.min_rtt_us = (self.min_rtt_us * 995 + clean_raw * 5) / 1000;
             }
+            let clean_adj = adjusted_rtt_us.max(self.min_rtt_us);
+            self.latest_rtt_us = (self.latest_rtt_us * 3 + clean_adj) / 4;
+        } else {
+            self.has_rtt_sample = true;
+            self.min_rtt_us = clean_raw;
+            self.latest_rtt_us = clean_raw;
+        }
+    }
+
+    pub fn on_ack(
+        &mut self,
+        now_us: u64,
+        rtt_pair_us: Option<(u64, u64)>,
+        peer_delivered_bytes: u64,
+    ) {
+        if let Some((raw_rtt, adj_rtt)) = rtt_pair_us {
+            self.on_rfc9002_rtt_pair(raw_rtt, adj_rtt);
         }
         if !self.peer_rx_rate_active {
             if peer_delivered_bytes > self.last_delivered_bytes
@@ -320,13 +332,18 @@ impl BbrPacer {
         let bw_grew = !first
             && !self.strict_policer_mode
             && !inflated
-            && rx_wire_rate_bps > prev_bw * 114 / 100;
+            && rx_wire_rate_bps > prev_bw * 108 / 100;
         if inflated || (!is_low_rtt && first && rx_wire_rate_bps < prev_bw) {
             self.startup_rounds_left = 0;
             self.pacing_gain = 0.78;
+        } else if first && is_low_rtt {
+            self.startup_rounds_left = 2;
+            self.pacing_gain = 1.55;
         } else if bw_grew {
             self.pacing_gain = if rtt_spread_us >= 8_000 && self.btl_bw_bps <= 18_750_000 {
                 1.32
+            } else if rtt_spread_us >= 25_000 {
+                1.42
             } else if rtt_spread_us >= 8_000 {
                 1.85
             } else {
@@ -599,11 +616,18 @@ pub struct TransportSession {
     /// Interactive / short-stream (`<= 256 KiB` web page / RPC / SACK repair) paced priority queue
     /// `(opt_path_id, opt_stream_seg_tag, plain_bytes)` eliminating HoL latency behind 32 MB downloads!
     outbound_short_stream_queue: VecDeque<QueuedStreamPacket>,
+    /// Strict FIFO short-stream FEC queue `(opt_path_id, fec_block_id, plain_bytes)` — preempts bulk downloads
+    /// without LIFO-inverting sequential blocks `1..8` of a new stream!
+    outbound_short_fec_queue: VecDeque<(Option<u8>, u32, Vec<u8>)>,
     /// Independent per-stream bulk outbound queues (`stream_id -> queue`) scheduled via round-robin (`DRR`)!
     per_stream_wire_queues: BTreeMap<u32, VecDeque<QueuedStreamPacket>>,
     stream_rr_cursor: u32,
-    /// BBR-paced shared queue for per-path FEC shards and L3 IP datagrams.
-    outbound_wire_queue: VecDeque<(Option<u8>, Vec<u8>)>,
+    /// BBR-paced shared queue `(opt_path_id, fec_block_id, plain_bytes)` for bulk FEC shards and L3 IP datagrams.
+    outbound_wire_queue: VecDeque<(Option<u8>, u32, Vec<u8>)>,
+    /// Per-block wire-departure ledger `(block_id, first_wire_seal_ts_us)` indexed by `block_id & 511`.
+    fec_block_wire_seal_table: Box<[(u32, u64); 512]>,
+    last_clock_us: u64,
+    responder_idle_probe_silence: bool,
     urgent_repair_budget: usize,
     per_stream_window_bytes: u64,
     last_data_activity_us: u64,
@@ -712,9 +736,13 @@ impl TransportSession {
             pending_control_frames: VecDeque::new(),
             outbound_priority_queue: VecDeque::with_capacity(64),
             outbound_short_stream_queue: VecDeque::with_capacity(64),
+            outbound_short_fec_queue: VecDeque::with_capacity(64),
             per_stream_wire_queues: BTreeMap::new(),
             stream_rr_cursor: 0,
             outbound_wire_queue: VecDeque::new(),
+            fec_block_wire_seal_table: Box::new([(0u32, 0u64); 512]),
+            last_clock_us: 0,
+            responder_idle_probe_silence: false,
             urgent_repair_budget: 0,
             per_stream_window_bytes: DEFAULT_PER_STREAM_WINDOW_BYTES,
             last_data_activity_us: 0,
@@ -854,6 +882,79 @@ impl TransportSession {
     }
 
     /// Bulk datagrams already encoded and queued across all independent stream queues for BBR pacing release.
+    /// Updates the monotonic session clock (`now_us`) for accurate reader drain-rate accounting.
+    #[inline]
+    pub fn advance_clock(&mut self, now_us: u64) {
+        self.last_clock_us = self.last_clock_us.max(now_us);
+    }
+
+    /// Returns `Some(first_wire_seal_ts_us)` if `fec_block_id` has actually been sealed onto the wire by `poll_transmit`.
+    #[inline]
+    pub fn fec_block_wire_sealed_at_us(&self, fec_block_id: u32) -> Option<u64> {
+        if fec_block_id == 0 {
+            return None;
+        }
+        let (bid, ts) = self.fec_block_wire_seal_table[(fec_block_id as usize) & 511];
+        if bid == fec_block_id {
+            Some(ts)
+        } else {
+            None
+        }
+    }
+
+    /// RFC 9002 §5.3 compliant RTT extraction from `Frame::Ack` / `Frame::AckRanges`:
+    /// - Requires `probe_seq` itself to be acknowledged (ignoring `largest_pkt > probe_seq` when `probe_seq` is missing!),
+    /// - Updates `min_rtt` strictly from `raw_rtt = now_us - sent_us` (never subtracting `ack_delay_us`!),
+    /// - Subtracts `ack_delay_us` (capped at `15 ms`) for `adjusted_rtt` ONLY when `largest_pkt == probe_seq`
+    ///   AND `raw_rtt > current_min_rtt + capped_delay`.
+    fn sample_rfc9002_rtt(
+        &mut self,
+        now_us: u64,
+        largest_pkt: u64,
+        ack_delay_us: u32,
+        probe_specifically_acked: bool,
+    ) -> Option<(u64, u64)> {
+        let (probe_seq, sent_us) = self.rtt_probe_pkt?;
+        if !probe_specifically_acked {
+            if largest_pkt > probe_seq.saturating_add(64) {
+                self.rtt_probe_pkt = None;
+            }
+            return None;
+        }
+        if now_us <= sent_us {
+            return None;
+        }
+        self.rtt_probe_pkt = None;
+        let raw_rtt = now_us.saturating_sub(sent_us).max(500);
+        let delay_u64 = u64::from(ack_delay_us);
+        let min_sample = if raw_rtt <= 14_500 && delay_u64 <= 11_500 && raw_rtt > delay_u64 {
+            raw_rtt.saturating_sub(delay_u64).max(500)
+        } else {
+            raw_rtt
+        };
+        let capped_delay = if delay_u64 <= 15_000 { delay_u64 } else { 0 };
+        let min_anchor = if self.bbr.has_rtt_sample {
+            self.bbr.min_rtt_us().min(min_sample)
+        } else {
+            min_sample
+        };
+        let adjusted_rtt =
+            if largest_pkt == probe_seq && raw_rtt > min_anchor.saturating_add(capped_delay) {
+                raw_rtt - capped_delay
+            } else {
+                min_sample
+            };
+        self.measured_rtt_us = (self.measured_rtt_us * 3 + adjusted_rtt) / 4;
+        Some((min_sample, adjusted_rtt))
+    }
+
+    /// Suppresses server-originated background keepalive probes during steady-state idle when the client
+    /// already drives bidirectional staggered health probes across all active + scout paths.
+    #[inline]
+    pub fn set_responder_idle_probe_silence(&mut self, quiet: bool) {
+        self.responder_idle_probe_silence = quiet;
+    }
+
     #[inline]
     pub fn pending_bulk_datagrams(&self) -> usize {
         let per_stream: usize = self
@@ -861,7 +962,10 @@ impl TransportSession {
             .values()
             .map(VecDeque::len)
             .sum();
-        self.outbound_short_stream_queue.len() + per_stream + self.outbound_wire_queue.len()
+        self.outbound_short_stream_queue.len()
+            + self.outbound_short_fec_queue.len()
+            + per_stream
+            + self.outbound_wire_queue.len()
     }
 
     /// Total transmitted stream payload bytes not yet consumed by the peer receiver.
@@ -883,13 +987,19 @@ impl TransportSession {
     /// credit window (`Frame::StreamWindow`) have capacity to accept new payload bytes without
     /// a paused elephant stream ever blocking an interactive stream!
     pub fn can_accept_stream_data(&mut self, stream_id: u32) -> bool {
-        if self.is_backpressured() || self.wire_bytes_in_flight() >= self.wire_cwnd_bytes() {
+        if self.is_backpressured() {
             return false;
         }
-        let is_short_flow = self
-            .streams
-            .get(&stream_id)
-            .is_none_or(|s| s.tx_offset <= 262_144);
+        let cur_tx_off = self.streams.get(&stream_id).map_or(0, |s| s.tx_offset);
+        let is_initial_req = cur_tx_off < 16_384;
+        let short_q_len =
+            self.outbound_short_stream_queue.len() + self.outbound_short_fec_queue.len();
+        if self.wire_bytes_in_flight() >= self.wire_cwnd_bytes()
+            && !(is_initial_req && short_q_len < 48)
+        {
+            return false;
+        }
+        let is_short_flow = cur_tx_off <= 262_144;
         let stream_q_len = self
             .per_stream_wire_queues
             .get(&stream_id)
@@ -899,7 +1009,7 @@ impl TransportSession {
         } else {
             (64, 128)
         };
-        if stream_q_len >= max_sq || (!is_short_flow && self.pending_bulk_datagrams() >= max_bq) {
+        if stream_q_len >= max_sq || (!is_initial_req && self.pending_bulk_datagrams() >= max_bq) {
             return false;
         }
         if let Some(st) = self.streams.get_mut(&stream_id) {
@@ -987,11 +1097,26 @@ impl TransportSession {
     }
     /// Returns `true` when queued data is ready to transmit immediately without waiting for a timer sleep
     /// (both BBR pacing tokens and `cwnd` have room for at least one MTU packet).
+    /// Refills BBR pacing tokens up to `now_us` before checking `has_ready_paced_work()` in event loops.
+    #[inline]
+    pub fn refill_pacing(&mut self, now_us: u64) {
+        self.last_clock_us = self.last_clock_us.max(now_us);
+        self.bbr.loss_est_for_pacing = self.fec_enc.effective_loss();
+        self.bbr.refill(now_us);
+    }
+
     #[inline]
     pub fn has_ready_paced_work(&self) -> bool {
         self.pending_bulk_datagrams() > 0
             && self.bbr.can_send(1_400)
             && self.wire_bytes_in_flight() < self.wire_cwnd_bytes()
+    }
+
+    #[inline]
+    pub fn has_ready_uplink_pull_slot(&mut self, stream_id: u32) -> bool {
+        self.pending_bulk_datagrams() < 48
+            && self.bbr.can_send(1_400)
+            && self.can_accept_stream_data(stream_id)
     }
 
     #[inline]
@@ -1331,10 +1456,9 @@ impl TransportSession {
         }
         self.last_data_activity_us = now_us;
         self.tx_goodput_bytes += pkt.len() as u64;
+        let primary_path = self.multipath.select_sticky_best_gaming_path();
         let loss = self.fec_enc.effective_loss();
         let disp = self.gaming_tx.encode_immediate(pkt, loss);
-
-        let primary_path = self.multipath.select_sticky_best_gaming_path();
         let secondary_path = self
             .multipath
             .select_secondary_gaming_path(primary_path)
@@ -1365,6 +1489,12 @@ impl TransportSession {
             parity_frame.encode_into(&mut par_plain);
             self.outbound_priority_queue
                 .push_back((parity_path, par_plain));
+        }
+        if let Some(diag_frame) = disp.diagonal_parity {
+            let mut diag_plain = Vec::with_capacity(pkt.len() + 16);
+            diag_frame.encode_into(&mut diag_plain);
+            self.outbound_priority_queue
+                .push_back((secondary_path, diag_plain));
         }
 
         Ok(())
@@ -1418,7 +1548,7 @@ impl TransportSession {
                     self.fec_enc
                         .push_payload_for_path(now_us, fec_bkt, &self.tx_encode_scratch)?;
                 if !shards.is_empty() {
-                    self.enqueue_mode_fec_shards(now_us, None, chosen_path, shards, false);
+                    self.enqueue_mode_fec_shards(now_us, None, chosen_path, shards, false, false);
                 }
             }
         } else {
@@ -1455,6 +1585,7 @@ impl TransportSession {
             }
         }
 
+        self.last_clock_us = self.last_clock_us.max(now_us);
         let max_chunk = self.max_inner_chunk_len();
         let init_stream_win = self.per_stream_window_bytes;
         let btl_bw = self.bbr.btl_bw_bps();
@@ -1519,6 +1650,7 @@ impl TransportSession {
                         Some(stream_id),
                         chosen_path,
                         shards,
+                        is_short,
                         false,
                     );
                 }
@@ -1655,6 +1787,7 @@ impl TransportSession {
                         chosen_path,
                         shards,
                         short_now,
+                        false,
                     );
                 }
             }
@@ -1693,9 +1826,9 @@ impl TransportSession {
         self.total_fastpath_datagrams += 1;
         let plain = self.tx_encode_scratch.clone();
         if front_priority {
-            self.outbound_wire_queue.push_front((opt_path, plain));
+            self.outbound_wire_queue.push_front((opt_path, 0, plain));
         } else {
-            self.outbound_wire_queue.push_back((opt_path, plain));
+            self.outbound_wire_queue.push_back((opt_path, 0, plain));
         }
     }
 
@@ -1737,23 +1870,43 @@ impl TransportSession {
         }
     }
 
+    #[inline]
+    fn extract_fec_shard_block_id(f: &Frame) -> u32 {
+        match f {
+            Frame::FecShard { block_id, .. } => *block_id,
+            _ => 0,
+        }
+    }
+
     fn enqueue_mode_fec_shards(
         &mut self,
         now_us: u64,
         stream_id: Option<u32>,
         chosen_path: u8,
         shards: Vec<Frame>,
-        front_priority: bool,
+        short_fifo: bool,
+        front_repair: bool,
     ) {
         match self.multipath.mode() {
             MultipathMode::FlowBalanced | MultipathMode::SingleBestPath => {
-                self.enqueue_fec_shards_on_path(Some(chosen_path), shards, front_priority);
+                if short_fifo && !front_repair {
+                    for sf in shards {
+                        let bid = Self::extract_fec_shard_block_id(&sf);
+                        let mut plain = Vec::with_capacity(1400);
+                        sf.encode_into(&mut plain);
+                        self.outbound_short_fec_queue
+                            .push_back((Some(chosen_path), bid, plain));
+                    }
+                } else {
+                    self.enqueue_fec_shards_on_path(Some(chosen_path), shards, front_repair);
+                }
             }
             MultipathMode::AdaptiveStriping | MultipathMode::WeightedRoundRobin => {
                 let btl_bw = self.bbr.btl_bw_bps();
-                if front_priority {
+                if front_repair {
                     let mut front_batch = Vec::with_capacity(shards.len());
                     for sf in shards {
+                        let bid = Self::extract_fec_shard_block_id(&sf);
                         let mut plain = Vec::with_capacity(1400);
                         sf.encode_into(&mut plain);
                         let pid = self.multipath.select_tx_path_for_stream(
@@ -1762,13 +1915,28 @@ impl TransportSession {
                             plain.len() + 28,
                             btl_bw,
                         );
-                        front_batch.push((Some(pid), plain));
+                        front_batch.push((Some(pid), bid, plain));
                     }
                     for item in front_batch.into_iter().rev() {
-                        self.outbound_wire_queue.push_front(item);
+                        self.outbound_short_fec_queue.push_front(item);
+                    }
+                } else if short_fifo {
+                    for sf in shards {
+                        let bid = Self::extract_fec_shard_block_id(&sf);
+                        let mut plain = Vec::with_capacity(1400);
+                        sf.encode_into(&mut plain);
+                        let pid = self.multipath.select_tx_path_for_stream(
+                            now_us,
+                            stream_id,
+                            plain.len() + 28,
+                            btl_bw,
+                        );
+                        self.outbound_short_fec_queue
+                            .push_back((Some(pid), bid, plain));
                     }
                 } else {
                     for sf in shards {
+                        let bid = Self::extract_fec_shard_block_id(&sf);
                         let mut plain = Vec::with_capacity(1400);
                         sf.encode_into(&mut plain);
                         let pid = self.multipath.select_tx_path_for_stream(
@@ -1777,7 +1945,7 @@ impl TransportSession {
                             plain.len() + 28,
                             btl_bw,
                         );
-                        self.outbound_wire_queue.push_back((Some(pid), plain));
+                        self.outbound_wire_queue.push_back((Some(pid), bid, plain));
                     }
                 }
             }
@@ -1793,18 +1961,20 @@ impl TransportSession {
         if front_priority {
             let mut front_batch = Vec::with_capacity(shards.len());
             for sf in shards {
+                let bid = Self::extract_fec_shard_block_id(&sf);
                 let mut plain = Vec::with_capacity(1400);
                 sf.encode_into(&mut plain);
-                front_batch.push((opt_path, plain));
+                front_batch.push((opt_path, bid, plain));
             }
             for item in front_batch.into_iter().rev() {
-                self.outbound_wire_queue.push_front(item);
+                self.outbound_short_fec_queue.push_front(item);
             }
         } else {
             for sf in shards {
+                let bid = Self::extract_fec_shard_block_id(&sf);
                 let mut plain = Vec::with_capacity(1400);
                 sf.encode_into(&mut plain);
-                self.outbound_wire_queue.push_back((opt_path, plain));
+                self.outbound_wire_queue.push_back((opt_path, bid, plain));
             }
         }
     }
@@ -1877,7 +2047,20 @@ impl TransportSession {
                     if seg_off >= first_ooo || rtx_batch.len() >= 20 {
                         break;
                     }
-                    let age = now_us.saturating_sub(seg.last_sent_us);
+                    let wire_depart_us = if seg.fec_block_id > 0 && seg.retransmits == 0 {
+                        let (s_bid, s_ts) =
+                            self.fec_block_wire_seal_table[(seg.fec_block_id as usize) & 511];
+                        if s_bid == seg.fec_block_id {
+                            s_ts.max(seg.last_sent_us)
+                        } else if seg.fec_block_id >= oldest_fec_blk {
+                            continue;
+                        } else {
+                            seg.last_sent_us
+                        }
+                    } else {
+                        seg.last_sent_us
+                    };
+                    let age = now_us.saturating_sub(wire_depart_us);
                     let evicted_from_fec = seg.fec_block_id == 0
                         || seg.fec_block_id < oldest_fec_blk
                         || seg.fec_block_id < min_incomplete_block_id;
@@ -1974,8 +2157,17 @@ impl TransportSession {
         let next_blk = self.fec_enc.current_pending_or_next_block_id();
         // Fast PTO (`1.5 * RTT`) for M=0 or FEC-evicted tail blocks; conservative (`4 * RTT`, >=380ms)
         // while FEC + Parity-ARQ still owns the block so we never duplicate normal RS repairs!
-        let evicted_pto_us = (true_rtt_us * 3 / 2 + 25_000).clamp(75_000, 500_000);
-        let active_fec_pto_us = (true_rtt_us * 4 + 60_000).clamp(380_000, 1_200_000);
+        let sub_4ms = self.bbr.has_bw_sample() && self.bbr.min_rtt_us() < 4_000;
+        let evicted_pto_us = if sub_4ms {
+            22_000
+        } else {
+            (true_rtt_us * 3 / 2 + 25_000).clamp(75_000, 500_000)
+        };
+        let active_fec_pto_us = if sub_4ms {
+            65_000
+        } else {
+            (true_rtt_us * 4 + 60_000).clamp(380_000, 1_200_000)
+        };
 
         let mut pto_batch: Vec<(u32, u64, Vec<u8>, bool, u32)> = Vec::new();
         for (&sid, st) in &mut self.streams {
@@ -1983,10 +2175,26 @@ impl TransportSession {
                 break;
             }
             for (&seg_off, seg) in st.tx_unacked.iter_mut().take(2) {
-                if seg.fec_block_id == 0 && seg.wire_pkt_num == 0 && seg.retransmits == 0 {
-                    // Segment is still waiting in local BBR pacing queue; do not fire premature PTO!
-                    continue;
-                }
+                let wire_depart_us = if seg.retransmits == 0 {
+                    if seg.fec_block_id == 0 {
+                        if seg.wire_pkt_num == 0 {
+                            continue;
+                        }
+                        seg.last_sent_us
+                    } else {
+                        let (s_bid, s_ts) =
+                            self.fec_block_wire_seal_table[(seg.fec_block_id as usize) & 511];
+                        if s_bid == seg.fec_block_id {
+                            s_ts.max(seg.last_sent_us)
+                        } else if seg.fec_block_id >= oldest_fec_blk {
+                            continue;
+                        } else {
+                            seg.last_sent_us
+                        }
+                    }
+                } else {
+                    seg.last_sent_us
+                };
                 let base_pto = if seg.fec_block_id == 0 || seg.fec_block_id < oldest_fec_blk {
                     evicted_pto_us
                 } else {
@@ -1994,7 +2202,7 @@ impl TransportSession {
                 };
                 let backoff_mult = 1u64 << seg.retransmits.min(3);
                 let deadline = (base_pto.saturating_mul(backoff_mult)).min(1_500_000);
-                if now_us.saturating_sub(seg.last_sent_us) >= deadline {
+                if now_us.saturating_sub(wire_depart_us) >= deadline {
                     seg.last_sent_us = now_us;
                     seg.fec_block_id = next_blk;
                     seg.retransmits = seg.retransmits.saturating_add(1);
@@ -2139,8 +2347,11 @@ impl TransportSession {
         rx_path_id: u8,
         wire_pkt: &mut [u8],
     ) -> Result<(), TransportError> {
+        self.last_clock_us = self.last_clock_us.max(now_us);
         let wire_len = wire_pkt.len();
-        let (pkt_num, plain_slice) = self.crypto.open_packet_in_place(now_us, wire_pkt)?;
+        let (pkt_num, plain_slice) = self
+            .crypto
+            .open_packet_in_place(self.last_clock_us, wire_pkt)?;
         let Ok(frames) = Frame::decode_all(plain_slice) else {
             return Ok(());
         };
@@ -2153,12 +2364,13 @@ impl TransportSession {
         rx_path_id: u8,
         wire_pkt: &[u8],
     ) -> Result<(), TransportError> {
+        self.last_clock_us = self.last_clock_us.max(now_us);
         let wire_len = wire_pkt.len();
         self.rx_wire_scratch.clear();
         self.rx_wire_scratch.extend_from_slice(wire_pkt);
         let (pkt_num, plain_slice) = self
             .crypto
-            .open_packet_in_place(now_us, &mut self.rx_wire_scratch)?;
+            .open_packet_in_place(self.last_clock_us, &mut self.rx_wire_scratch)?;
         let Ok(frames) = Frame::decode_all(plain_slice) else {
             return Ok(());
         };
@@ -2182,7 +2394,6 @@ impl TransportSession {
                     | Frame::FecShard { .. }
                     | Frame::IpPacket { .. }
                     | Frame::StreamData { .. }
-                    | Frame::NackNeedRepair { .. }
             )
         });
         if has_data_payload {
@@ -2280,25 +2491,19 @@ impl TransportSession {
                         None,
                         has_companion_ack_ranges,
                     );
-                    let mut ack_rtt = None;
-                    if let Some((probe_seq, sent_us)) = self.rtt_probe_pkt {
-                        if largest_pkt >= probe_seq && now_us > sent_us {
-                            let sample = now_us
-                                .saturating_sub(sent_us)
-                                .saturating_sub(u64::from(ack_delay_us))
-                                .max(500);
-                            self.measured_rtt_us = (self.measured_rtt_us * 3 + sample) / 4;
-                            ack_rtt = Some(sample);
-                            self.rtt_probe_pkt = None;
-                        }
-                    }
+                    let probe_acked = self.rtt_probe_pkt.is_some_and(|(pseq, _)| {
+                        largest_pkt >= pseq
+                            && (largest_pkt - pseq) < 64
+                            && (ack_bitmap & (1u64 << (largest_pkt - pseq))) != 0
+                    });
+                    let ack_rtt =
+                        self.sample_rfc9002_rtt(now_us, largest_pkt, ack_delay_us, probe_acked);
                     let await_clean_stream_sync = !self.streams.is_empty()
                         && self.fec_enc.effective_loss() <= 0.03
-                        && self.total_stream_sync_frames == 0
                         && !self.bbr.peer_rx_rate_active;
                     if await_clean_stream_sync {
-                        if let Some(rtt) = ack_rtt {
-                            self.bbr.on_ack(now_us, Some(rtt), 0);
+                        if let Some(rtt_pair) = ack_rtt {
+                            self.bbr.on_ack(now_us, Some(rtt_pair), 0);
                         }
                     } else {
                         self.bbr.on_ack(now_us, ack_rtt, delivered_bytes);
@@ -2309,10 +2514,10 @@ impl TransportSession {
                     {
                         self.bbr.pacing_gain = 1.12;
                     }
-                    self.fec_enc
-                        .set_queue_inflated(self.bbr.is_queue_inflated_with_spread(
-                            self.multipath.max_reachable_rtt_spread_us(),
-                        ));
+                    self.fec_enc.set_queue_inflated(
+                        self.bbr
+                            .is_queue_inflated_with_spread(self.multipath.active_rtt_spread_us()),
+                    );
                     if wire_loss_permille != u16::MAX {
                         if wire_loss_permille >= 5 {
                             self.bbr.on_loss_signal();
@@ -2335,16 +2540,13 @@ impl TransportSession {
                         Some(&ranges),
                         false,
                     );
-                    if let Some((probe_seq, sent_us)) = self.rtt_probe_pkt {
-                        if largest_pkt >= probe_seq && now_us > sent_us {
-                            let sample = now_us
-                                .saturating_sub(sent_us)
-                                .saturating_sub(u64::from(ack_delay_us))
-                                .max(500);
-                            self.measured_rtt_us = (self.measured_rtt_us * 3 + sample) / 4;
-                            self.bbr.on_rtt_sample(sample);
-                            self.rtt_probe_pkt = None;
-                        }
+                    let probe_acked = self.rtt_probe_pkt.is_some_and(|(pseq, _)| {
+                        ranges.iter().any(|&(s, e)| pseq >= s && pseq <= e)
+                    });
+                    if let Some((raw_rtt, adj_rtt)) =
+                        self.sample_rfc9002_rtt(now_us, largest_pkt, ack_delay_us, probe_acked)
+                    {
+                        self.bbr.on_rfc9002_rtt_pair(raw_rtt, adj_rtt);
                     }
                     let _ = delivered_wire_bytes;
                     if wire_loss_permille != u16::MAX {
@@ -2442,6 +2644,28 @@ impl TransportSession {
                         },
                         None,
                     ));
+                    if self.rx_pkts_since_ack > 0 && self.pending_bulk_datagrams() == 0 {
+                        let ack_delay = now_us
+                            .saturating_sub(self.largest_rx_pkt_ts_us)
+                            .min(u64::from(u32::MAX))
+                            as u32;
+                        let obs_permille = self.fec_dec.observed_wire_loss_permille();
+                        let bitmap64 = self.crypto.recent_ack_bitmap_64();
+                        self.pending_control_frames.push_back((
+                            None,
+                            Frame::Ack {
+                                path_id: rx_path_id,
+                                largest_pkt: self.largest_rx_pkt,
+                                ack_delay_us: ack_delay,
+                                delivered_bytes: self.rx_wire_bytes,
+                                wire_loss_permille: obs_permille,
+                                ack_bitmap: bitmap64,
+                            },
+                            None,
+                        ));
+                        self.rx_pkts_since_ack = 0;
+                        self.last_ack_sent_us = now_us;
+                    }
                 }
                 Frame::PathProbeAck {
                     path_id: probed_path,
@@ -2467,10 +2691,10 @@ impl TransportSession {
                     if probed_path == self.multipath.select_sticky_best_gaming_path() {
                         self.bbr.on_rtt_sample(rtt_us);
                     }
-                    self.fec_enc
-                        .set_queue_inflated(self.bbr.is_queue_inflated_with_spread(
-                            self.multipath.max_reachable_rtt_spread_us(),
-                        ));
+                    self.fec_enc.set_queue_inflated(
+                        self.bbr
+                            .is_queue_inflated_with_spread(self.multipath.active_rtt_spread_us()),
+                    );
                 }
                 other => {
                     self.rx_decoded_bytes += wire_len as u64;
@@ -2678,16 +2902,20 @@ impl TransportSession {
             st.rx_app_consumed_offset += take as u64;
 
             // Per-stream drain-rate BDP auto-tuning (Linux `tcp_rmem` style):
-            // Stays strictly at `2.0 MiB` (`base_stream_win`) for cold, paused, or `<= 130 Mbps` flows,
-            // and scales up to `12 MiB` (`2.6 * stream_drain_BDP`) ONLY when this specific stream is actively
-            // draining above `~140 Mbps` with no unread socket backlog (`rx_ready <= 256 KiB`)!
-            let ts_now = st.rx_last_arrival_us;
+            // Uses monotonic session wall-clock `last_clock_us` (never freezing when draining buffered `rx_ready`
+            // chunks without new arrivals!), stays strictly at `2.0 MiB` (`base_stream_win`) for cold, paused,
+            // or `<= 140 Mbps` flows, and scales up to `12 MiB` (`2.6 * stream_drain_BDP`) ONLY when actively
+            // draining above `140 Mbps` (`17.5 MB/s`) with low unread backlog (`rx_ready <= 256 KiB`)!
+            let ts_now = self.last_clock_us.max(st.rx_last_arrival_us);
             if ts_now > 0 {
                 if st.rx_stream_drain_epoch_us == 0
                     || ts_now.saturating_sub(st.rx_stream_drain_epoch_us) > 250_000
                 {
                     st.rx_stream_drain_epoch_us = ts_now;
                     st.rx_stream_drain_bytes = take as u64;
+                    if st.rx_ready.len() > 262_144 {
+                        st.rx_stream_drain_bps /= 2;
+                    }
                 } else {
                     st.rx_stream_drain_bytes = st.rx_stream_drain_bytes.saturating_add(take as u64);
                     let dt = ts_now.saturating_sub(st.rx_stream_drain_epoch_us);
@@ -2704,9 +2932,9 @@ impl TransportSession {
                     }
                 }
             }
-            let auto_bdp_win = if st.rx_ready.len() <= 131_072
+            let auto_bdp_win = if st.rx_ready.len() <= 262_144
                 && st.rx_app_consumed_offset >= 2 * 1024 * 1024
-                && st.rx_stream_drain_bps > 18_750_000
+                && st.rx_stream_drain_bps > 17_500_000
             {
                 ((u128::from(st.rx_stream_drain_bps) * u128::from(rtt_for_win) * 26) / 10_000_000)
                     as u64
@@ -2773,8 +3001,14 @@ impl TransportSession {
                     if st.last_window_announce_us == 0 {
                         st.last_window_announce_us = now_us;
                     } else {
+                        let base_win_rto =
+                            if self.bbr.has_bw_sample() && self.bbr.min_rtt_us() < 4_000 {
+                                20_000u64
+                            } else {
+                                250_000u64
+                            };
                         let interval_us =
-                            (250_000u64 << st.window_retry_backoff.min(2)).min(1_000_000);
+                            (base_win_rto << st.window_retry_backoff.min(4)).min(1_000_000);
                         if now_us.saturating_sub(st.last_window_announce_us) >= interval_us {
                             st.last_window_announce_us = now_us;
                             st.window_retry_backoff =
@@ -2890,6 +3124,7 @@ impl TransportSession {
     }
 
     pub fn poll_transmit(&mut self, now_us: u64) -> Result<Vec<OutboundDatagram>, TransportError> {
+        self.last_clock_us = self.last_clock_us.max(now_us);
         self.bbr.loss_est_for_pacing = self.fec_enc.effective_loss();
         self.bbr.refill(now_us);
         self.fec_enc.set_queue_inflated(
@@ -2914,7 +3149,7 @@ impl TransportSession {
             } else {
                 pid
             };
-            self.enqueue_mode_fec_shards(now_us, None, target_pid, deadline_shards, false);
+            self.enqueue_mode_fec_shards(now_us, None, target_pid, deadline_shards, false, false);
         }
 
         for inner in self.fec_dec.poll_recovery(now_us)? {
@@ -2980,7 +3215,11 @@ impl TransportSession {
             let rtt_est = self.effective_session_rtt_us();
             // 1. RFC 9002 §6.2.4 Tail-Loss PTO Probe: if all outbound data stopped and the peer's tail ACK
             //    was lost on the wire, send 1 lightweight ack-eliciting PathProbe to elicit an immediate ACK.
-            let tail_pto_us = (rtt_est * 2 + 20_000).clamp(70_000, 320_000);
+            let tail_pto_us = if self.bbr.has_bw_sample() && self.bbr.min_rtt_us() < 4_000 {
+                18_000
+            } else {
+                (rtt_est * 2 + 20_000).clamp(70_000, 320_000)
+            };
             if self.last_ack_eliciting_tx_us > 0
                 && now_us.saturating_sub(self.last_ack_eliciting_tx_us) >= tail_pto_us
                 && self.pending_control_frames.is_empty()
@@ -3084,19 +3323,22 @@ impl TransportSession {
             }
         }
 
-        let any_unprobed_path = self
-            .multipath
-            .paths()
-            .iter()
-            .any(|p| p.acked_packets == 0 && p.lost_probes < 3);
-        if self.cfg.enable_sizing_probes {
+        let any_unprobed_path = self.multipath.paths().iter().any(|p| {
+            !p.has_rtt_sample
+                && p.acked_packets == 0
+                && p.lost_probes < 3
+                && (!self.responder_idle_probe_silence || !p.is_scout)
+        });
+        if self.cfg.enable_sizing_probes
+            && !(self.responder_idle_probe_silence && !is_data_active && !any_unprobed_path)
+        {
             let staggered_idle = !any_unprobed_path && !is_data_active;
             let health_interval_us = if any_unprobed_path {
                 180_000
             } else if is_data_active {
                 250_000
             } else {
-                2_500_000
+                3_500_000
             };
             if self.last_health_probe_us == 0
                 || now_us.saturating_sub(self.last_health_probe_us) >= health_interval_us
@@ -3237,7 +3479,9 @@ impl TransportSession {
             }
             let next_plain_len = if let Some((_, _, p)) = self.outbound_short_stream_queue.front() {
                 Some(p.len())
-            } else if let Some((_, p)) = self.outbound_wire_queue.front() {
+            } else if let Some((_, _, p)) = self.outbound_short_fec_queue.front() {
+                Some(p.len())
+            } else if let Some((_, _, p)) = self.outbound_wire_queue.front() {
                 Some(p.len())
             } else {
                 self.per_stream_wire_queues
@@ -3254,9 +3498,13 @@ impl TransportSession {
                 break;
             }
 
+            let mut sealed_fec_blk_id = 0u32;
             let popped: Option<QueuedStreamPacket> =
                 if let Some(short_item) = self.outbound_short_stream_queue.pop_front() {
                     Some(short_item)
+                } else if let Some((op, bid, pl)) = self.outbound_short_fec_queue.pop_front() {
+                    sealed_fec_blk_id = bid;
+                    Some((op, None, pl))
                 } else if !self.per_stream_wire_queues.is_empty()
                     && (self.outbound_wire_queue.is_empty() || (ready.len() & 1) == 0)
                 {
@@ -3286,19 +3534,27 @@ impl TransportSession {
                         }
                         item
                     } else {
-                        self.outbound_wire_queue
-                            .pop_front()
-                            .map(|(op, pl)| (op, None, pl))
+                        self.outbound_wire_queue.pop_front().map(|(op, bid, pl)| {
+                            sealed_fec_blk_id = bid;
+                            (op, None, pl)
+                        })
                     }
                 } else {
-                    self.outbound_wire_queue
-                        .pop_front()
-                        .map(|(op, pl)| (op, None, pl))
+                    self.outbound_wire_queue.pop_front().map(|(op, bid, pl)| {
+                        sealed_fec_blk_id = bid;
+                        (op, None, pl)
+                    })
                 };
 
             let Some((opt_path, opt_seg_tag, plain)) = popped else {
                 break;
             };
+            if sealed_fec_blk_id > 0 {
+                let slot = &mut self.fec_block_wire_seal_table[(sealed_fec_blk_id as usize) & 511];
+                if slot.0 != sealed_fec_blk_id {
+                    *slot = (sealed_fec_blk_id, now_us);
+                }
+            }
             if self.urgent_repair_budget > 0 {
                 self.urgent_repair_budget -= 1;
                 urgent_emitted_this_poll += 1;
@@ -3646,5 +3902,370 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn short_stream_fec_preserves_strict_fifo_block_order_and_zero_false_nacks() {
+        let cfg = SessionConfig {
+            active_paths: 4,
+            enable_sizing_probes: false,
+            ..SessionConfig::default()
+        };
+        let (mut tx, mut rx) = make_session_pair(cfg);
+        tx.set_multipath_mode(MultipathMode::AdaptiveStriping);
+        tx.fec_enc.reset_loss_estimate(0.05);
+
+        let payload = vec![0x5Au8; 512 * 1024];
+        let mut off = 0usize;
+        let mut now_us = 10_000u64;
+        let mut seen_blocks = Vec::new();
+        let mut received = Vec::with_capacity(payload.len());
+
+        while off < payload.len() || received.len() < payload.len() {
+            while off < payload.len() && tx.can_accept_stream_data(1) {
+                let end = (off + 32_768).min(payload.len());
+                let fin = end == payload.len();
+                let n = tx
+                    .send_stream_data(now_us, 1, &payload[off..end], fin)
+                    .unwrap();
+                if n == 0 {
+                    break;
+                }
+                off += n;
+            }
+            for d in tx.poll_transmit(now_us).unwrap() {
+                let mut inspect = d.bytes.clone();
+                // Inspect plaintext via a shadow receiver or observe monotonic rx.fec_dec block order:
+                rx.on_datagram_in_place(now_us + 30_000, d.path_id, &mut inspect)
+                    .unwrap();
+                let top_blk = rx.fec_dec.highest_seen_block_id();
+                if top_blk > 0 && seen_blocks.last().copied() != Some(top_blk) {
+                    seen_blocks.push(top_blk);
+                }
+            }
+            while let Some((ch, _)) = rx.recv_stream_data(1, 65_536) {
+                if ch.is_empty() {
+                    break;
+                }
+                received.extend_from_slice(&ch);
+            }
+            for d in rx.poll_transmit(now_us + 31_000).unwrap() {
+                tx.on_datagram(now_us + 60_000, d.path_id, &d.bytes)
+                    .unwrap();
+            }
+            now_us += 2_000;
+            assert!(now_us < 4_000_000, "upload timed out");
+        }
+
+        assert_eq!(received, payload);
+        assert!(
+            seen_blocks.len() >= 10,
+            "expected >= 10 sequential FEC blocks, got {seen_blocks:?}"
+        );
+        for pair in seen_blocks.windows(2) {
+            assert!(
+                pair[1] > pair[0] && pair[1] <= pair[0] + 2,
+                "LIFO block inversion detected in initial FEC stream blocks: {seen_blocks:?}"
+            );
+        }
+        assert_eq!(
+            seen_blocks[0], 1,
+            "Block 1 must arrive first, got {seen_blocks:?}"
+        );
+        assert_eq!(
+            tx.fec_enc.total_arq_repair_sent, 0,
+            "expected 0 false NACK repairs on 0%-loss stream, got {}",
+            tx.fec_enc.total_arq_repair_sent
+        );
+    }
+
+    #[test]
+    fn recv_stream_data_wall_clock_drain_rate_holds_2mib_on_slow_reader_and_expands_on_fast_acceleration(
+    ) {
+        let cfg = SessionConfig {
+            active_paths: 3,
+            initial_bw_bps: 62_500_000,
+            enable_sizing_probes: false,
+            ..SessionConfig::default()
+        };
+        let (mut tx, mut rx) = make_session_pair(cfg);
+        rx.quota = SessionQuota::new(8_192);
+        tx.fec_enc.reset_loss_estimate(0.0);
+        rx.emit_immediate_path_probe(10_000, 0);
+        for d in rx.poll_transmit(10_000).unwrap() {
+            tx.on_datagram(40_000, d.path_id, &d.bytes).unwrap();
+        }
+        for d in tx.poll_transmit(40_100).unwrap() {
+            rx.on_datagram(70_000, d.path_id, &d.bytes).unwrap();
+        }
+
+        // Buffer 1.8 MiB into rx_ready at t = 100 ms, then stop arrivals and read slowly over 350 ms (~30 Mbps)
+        let blob = vec![0x33u8; 1_900_000];
+        let mut sent = 0usize;
+        let mut t_us = 100_000u64;
+        while sent < blob.len() {
+            let end = (sent + 32_768).min(blob.len());
+            if let Ok(n) = tx.send_stream_data(t_us, 1, &blob[sent..end], false) {
+                sent += n;
+            }
+            for d in tx.poll_transmit(t_us).unwrap() {
+                rx.on_datagram(t_us + 30_000, d.path_id, &d.bytes).unwrap();
+            }
+            for d in rx.poll_transmit(t_us + 31_000).unwrap() {
+                tx.on_datagram(t_us + 60_000, d.path_id, &d.bytes).unwrap();
+            }
+            t_us += 1_000;
+        }
+
+        // Slow drain with NO new arrivals: wall clock advances via advance_clock()
+        let mut drained = 0usize;
+        while drained < 1_048_576 {
+            t_us += 12_000;
+            rx.advance_clock(t_us);
+            let (ch, _) = rx.recv_stream_data(1, 32_768).unwrap();
+            drained += ch.len();
+        }
+        let slow_win = rx.streams[&1]
+            .advertised_max_stream_data
+            .saturating_sub(rx.streams[&1].rx_app_consumed_offset);
+        assert!(
+            slow_win <= 2_200_000,
+            "slow reader must stay near 2 MiB window, got {slow_win}"
+        );
+
+        // Feed another 1.6 MiB and drain rapidly (> 300 Mbps) across real wall-clock ticks
+        let blob2 = vec![0x44u8; 2_600_000];
+        let mut sent2 = 0usize;
+        while sent2 < blob2.len() {
+            for d in rx.poll_transmit(t_us).unwrap() {
+                tx.on_datagram(t_us + 1_000, d.path_id, &d.bytes).unwrap();
+            }
+            let end = (sent2 + 65_536).min(blob2.len());
+            if let Ok(n) = tx.send_stream_data(t_us + 2_000, 1, &blob2[sent2..end], false) {
+                sent2 += n;
+            }
+            for d in tx.poll_transmit(t_us + 2_000).unwrap() {
+                rx.on_datagram(t_us + 4_000, d.path_id, &d.bytes).unwrap();
+            }
+            t_us += 2_000;
+            rx.advance_clock(t_us + 3_000);
+            while let Some((ch, _)) = rx.recv_stream_data(1, 131_072) {
+                if ch.is_empty() {
+                    break;
+                }
+                drained += ch.len();
+            }
+        }
+        let fast_win = rx.streams[&1]
+            .advertised_max_stream_data
+            .saturating_sub(rx.streams[&1].rx_app_consumed_offset);
+        assert!(
+            fast_win >= 3_500_000,
+            "fast reader (>300 Mbps) must auto-scale stream window >= 3.5 MiB, got {fast_win}"
+        );
+        for step in 1..=8u64 {
+            let tf = t_us + step * 5_000;
+            for d in tx.poll_transmit(tf).unwrap() {
+                rx.on_datagram(tf + 1_000, d.path_id, &d.bytes).unwrap();
+            }
+            for d in rx.poll_transmit(tf + 1_500).unwrap() {
+                tx.on_datagram(tf + 2_500, d.path_id, &d.bytes).unwrap();
+            }
+            while let Some((ch, _)) = rx.recv_stream_data(1, 262_144) {
+                if ch.is_empty() {
+                    break;
+                }
+                drained += ch.len();
+            }
+        }
+        assert_eq!(drained, blob.len() + blob2.len());
+    }
+
+    #[test]
+    fn arrival_timestamped_probes_never_poison_min_rtt_under_95ms_worker_queue_stall() {
+        let cfg = SessionConfig {
+            active_paths: 4,
+            enable_sizing_probes: true,
+            ..SessionConfig::default()
+        };
+        let (mut cli, mut srv) = make_session_pair(cfg);
+        cli.fec_enc.reset_loss_estimate(0.0);
+        srv.set_responder_idle_probe_silence(true);
+        let rtts_us = [55_600u64, 56_400, 52_200, 55_900];
+
+        // Round 1: initial probe at t = 100 ms; responses arrive at socket at t + rtt,
+        // EVEN THOUGH main loop only drains the channel 95 ms later (t = 251 ms, Cudy loop_age_us = 95ms!)
+        let mut t_send = 100_000u64;
+        for round in 0..4u64 {
+            let out = cli.poll_transmit(t_send).unwrap();
+            let mut responses = Vec::new();
+            for d in out {
+                let pid = (d.path_id as usize) % 4;
+                let srv_rx_ts = t_send + rtts_us[pid] / 2;
+                srv.on_datagram(srv_rx_ts, d.path_id, &d.bytes).unwrap();
+                for r in srv.poll_transmit(srv_rx_ts + 100).unwrap() {
+                    let sock_arrival_ts = t_send + rtts_us[pid];
+                    responses.push((r.path_id, sock_arrival_ts, r.bytes));
+                }
+            }
+            // Main worker wakes 95 ms late (`worker_now = t_send + 150_000`), passing `sock_arrival_ts`!
+            let worker_now = t_send + 150_000;
+            for (rpid, sock_ts, mut rbytes) in responses {
+                cli.on_datagram_in_place(sock_ts, rpid, &mut rbytes)
+                    .unwrap();
+            }
+            cli.advance_clock(worker_now);
+            t_send = worker_now + 260_000 + round * 10_000;
+        }
+
+        for (pid, &exp_rtt) in rtts_us.iter().enumerate() {
+            let p = &cli.multipath.paths()[pid];
+            assert!(p.has_rtt_sample, "path {pid} missing RTT sample");
+            assert!(
+                p.min_rtt_us >= 51_500 && p.min_rtt_us <= 58_000,
+                "path {pid} min_rtt_us poisoned to {} us (expected ~{})",
+                p.min_rtt_us,
+                exp_rtt
+            );
+        }
+        assert!(
+            cli.bbr_min_rtt_us() >= 51_500,
+            "BBR min_rtt_us poisoned to {} us",
+            cli.bbr_min_rtt_us()
+        );
+        cli.bbr
+            .on_receiver_clocked_rate(1_500_000, 15_000_000, 4_200, true);
+        assert!(
+            cli.wire_cwnd_bytes() > 900_000,
+            "56ms WAN cwnd falsely clamped to {} B",
+            cli.wire_cwnd_bytes()
+        );
+    }
+
+    #[test]
+    fn rfc9002_ack_delay_and_missing_probe_bit_never_poison_min_rtt_below_propagation() {
+        let cfg = SessionConfig {
+            active_paths: 3,
+            enable_sizing_probes: false,
+            ..SessionConfig::default()
+        };
+        let (mut tx, _rx) = make_session_pair(cfg);
+        tx.fec_enc.reset_loss_estimate(0.0);
+
+        tx.rtt_probe_pkt = Some((10, 100_000));
+        let pair0 = tx.sample_rfc9002_rtt(156_000, 10, 200, true).unwrap();
+        tx.bbr.on_rfc9002_rtt_pair(pair0.0, pair0.1);
+        assert_eq!(tx.bbr_min_rtt_us(), 56_000);
+
+        // Missing probe bit (`probe_seq=20` lost while `21` arrived early) -> must not sample!
+        tx.rtt_probe_pkt = Some((20, 200_000));
+        assert!(tx.sample_rfc9002_rtt(230_000, 21, 500, false).is_none());
+        assert_eq!(tx.bbr_min_rtt_us(), 56_000);
+
+        // Reordered older packet caused peer to report `ack_delay_us = 53_600` on `56_000` raw_rtt
+        // (the exact Cudy single-P `2.378 ms` poison vector!) -> RFC 9002 §5.3 preserves 56_000 us!
+        tx.rtt_probe_pkt = Some((30, 300_000));
+        let (raw, adj) = tx.sample_rfc9002_rtt(356_000, 30, 53_600, true).unwrap();
+        tx.bbr.on_rfc9002_rtt_pair(raw, adj);
+        assert_eq!(raw, 56_000);
+        assert!(
+            tx.bbr_min_rtt_us() >= 55_900 && adj >= 55_900,
+            "RFC 9002 §5.3 violated: min_rtt={} adj={}",
+            tx.bbr_min_rtt_us(),
+            adj
+        );
+    }
+
+    #[test]
+    fn per_block_wire_seal_ledger_distinguishes_out_of_order_multipath_blocks() {
+        let cfg = SessionConfig {
+            active_paths: 3,
+            enable_sizing_probes: false,
+            ..SessionConfig::default()
+        };
+        let (mut tx, _rx) = make_session_pair(cfg);
+        tx.fec_block_wire_seal_table[12] = (12, 50_000);
+        assert_eq!(tx.fec_block_wire_sealed_at_us(12), Some(50_000));
+        assert_eq!(
+            tx.fec_block_wire_sealed_at_us(11),
+            None,
+            "Block 11 must remain unsealed even after Block 12 sealed on another path!"
+        );
+    }
+
+    #[test]
+    fn urgent_nack_repairs_preempt_bulk_wire_queue_at_100_percent_priority() {
+        let cfg = SessionConfig {
+            active_paths: 3,
+            initial_bw_bps: 125_000_000,
+            enable_sizing_probes: false,
+            ..SessionConfig::default()
+        };
+        let (mut tx, mut rx) = make_session_pair(cfg);
+        tx.fec_enc.reset_loss_estimate(0.05);
+        let payload = vec![0x77u8; 400 * 1024];
+        let mut off = 0usize;
+        while off < payload.len() {
+            let end = (off + 32_768).min(payload.len());
+            let n = tx
+                .send_stream_data(10_000, 1, &payload[off..end], end == payload.len())
+                .unwrap();
+            off += n;
+        }
+        let first_wave = tx.poll_transmit(12_000).unwrap();
+        for (i, mut d) in first_wave.into_iter().take(35).enumerate() {
+            if i < 4 {
+                continue;
+            }
+            rx.on_datagram_in_place(20_000, d.path_id, &mut d.bytes)
+                .unwrap();
+        }
+        let repairs = tx.fec_enc.generate_repair_shards(1, 4).unwrap();
+        tx.enqueue_fec_shards_front(25_000, repairs);
+        let next_wave = tx.poll_transmit(26_000).unwrap();
+        for mut d in next_wave.into_iter().take(6) {
+            rx.on_datagram_in_place(35_000, d.path_id, &mut d.bytes)
+                .unwrap();
+        }
+        let _ = rx.poll_transmit(50_000).unwrap();
+        let (ch, _) = rx
+            .recv_stream_data(1, 65_536)
+            .expect("Block 1 must decode immediately from preemptive repairs");
+        assert!(ch.len() >= 1024);
+    }
+
+    #[test]
+    fn non_monotonic_multi_socket_arrival_timestamps_succeed_across_epoch_rekey() {
+        let cfg = SessionConfig {
+            active_paths: 3,
+            enable_sizing_probes: false,
+            ..SessionConfig::default()
+        };
+        let (mut tx, mut rx) = make_session_pair(cfg);
+        tx.fec_enc.reset_loss_estimate(0.0);
+        tx.send_stream_data(100_000, 1, b"pre-rekey", false)
+            .unwrap();
+        let mut p1 = tx.poll_transmit(100_000).unwrap();
+        let _ = tx.crypto.rotate_keys(150_000);
+        tx.send_stream_data(151_000, 1, b"-post-rekey", true)
+            .unwrap();
+        let mut p2 = tx.poll_transmit(151_000).unwrap();
+
+        for d in &mut p2 {
+            rx.on_datagram_in_place(200_000, d.path_id, &mut d.bytes)
+                .unwrap();
+        }
+        for d in &mut p1 {
+            rx.on_datagram_in_place(198_500, d.path_id, &mut d.bytes)
+                .unwrap();
+        }
+        let mut out = Vec::new();
+        while let Some((ch, _)) = rx.recv_stream_data(1, 4096) {
+            if ch.is_empty() {
+                break;
+            }
+            out.extend_from_slice(&ch);
+        }
+        assert_eq!(out, b"pre-rekey-post-rekey");
     }
 }

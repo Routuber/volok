@@ -214,6 +214,22 @@ impl MultipathScheduler {
         self.paths.len()
     }
 
+    /// Promotes a `Scout` path to `PathRole::Active` once live client traffic confirms a 4th distinct relay path.
+    pub fn promote_path_to_active(&mut self, path_id: u8) {
+        if let Some(p) = self.paths.iter_mut().find(|p| p.path_id == path_id) {
+            if p.role == PathRole::Scout {
+                p.role = PathRole::Active;
+                p.is_scout = false;
+                self.active_k = self
+                    .paths
+                    .iter()
+                    .filter(|ps| ps.role == PathRole::Active)
+                    .count()
+                    .max(1);
+            }
+        }
+    }
+
     /// Returns `true` when `path_id` has failed `>= 3` consecutive health probes without any intervening ACK.
     #[inline]
     pub fn is_path_unreachable(&self, path_id: u8) -> bool {

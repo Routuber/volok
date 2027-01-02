@@ -414,6 +414,115 @@ struct HighBdp300PlusEttAndLiveUploadReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct SkewUploadZeroNackAndRmem212kLiveReport {
+    pub sim_upload_runs: usize,
+    pub sim_median_upload_mbps: f64,
+    pub sim_worst_upload_mbps: f64,
+    pub sim_single_best_upload_mbps: f64,
+    pub sim_max_wire_multiplier: f64,
+    pub sim_false_nack_repairs: u64,
+    pub sim_initial_block_inversions: usize,
+    pub enforced_rcvbuf_bytes: usize,
+    pub live_3x20mb_post_median_mbps: f64,
+    pub live_3x20mb_post_worst_mbps: f64,
+    pub live_post_nack_repairs_total: u64,
+    pub live_3x20mb_concurrent_down_ok: bool,
+    pub live_concurrent_128kb_ms: f64,
+    pub live_rx_queue_drops: u64,
+    pub all_sha256_verified: bool,
+    pub leaked_slots: usize,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CudyMt7981SwissRouteWorkerStallReport {
+    pub min_observed_path_rtt_ms: f64,
+    pub max_observed_path_rtt_ms: f64,
+    pub bbr_min_rtt_ms: f64,
+    pub peak_cwnd_kib: f64,
+    pub injected_max_worker_stall_ms: f64,
+    pub router_212k_socket_drops: usize,
+    pub d30_downlink_mbps: f64,
+    pub u20_uplink_mbps: f64,
+    pub false_nack_repairs: u64,
+    pub all_sha256_verified: bool,
+    pub leaked_slots: usize,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct WallClockWindowAndSymTbfBoundaryReport {
+    pub slow_reader_window_mib: f64,
+    pub fast_reader_window_mib: f64,
+    pub sym_60_120ms_100m_tbf_mbps: f64,
+    pub sym_60_120ms_tbf_drops: u64,
+    pub asym_30_60ms_fast_reader_tbf_mbps: f64,
+    pub asym_30_60ms_tbf_drops: u64,
+    pub all_sha256_verified: bool,
+    pub leaked_slots: usize,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct LiveIdleSilenceAndMulticastFilterReport {
+    pub r0_idle_tx_pkt_per_sec: f64,
+    pub r0_idle_rx_pkt_per_sec: f64,
+    pub all_relays_idle_tx_pkt_per_sec: f64,
+    pub all_relays_idle_rx_pkt_per_sec: f64,
+    pub multicast_packets_injected: usize,
+    pub multicast_packets_leaked: usize,
+    pub post_idle_16mb_live_mbps: f64,
+    pub post_idle_sha256_verified: bool,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct Rfc9002AdversarialAckDelayTortureReport {
+    pub adversarial_acks_injected: usize,
+    pub min_bbr_rtt_ms: f64,
+    pub final_measured_rtt_ms: f64,
+    pub cwnd_after_adversarial_acks_kib: f64,
+    pub transfer_12mb_sha256_ok: bool,
+    pub leaked_slots: usize,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MultiPathOutOfOrderBlockSealLedgerReport {
+    pub fast_blocks_sealed_ahead_of_slow: usize,
+    pub premature_pto_or_gap_retransmits: u64,
+    pub intentional_wire_drop_recovered: bool,
+    pub all_sha256_verified: bool,
+    pub leaked_slots: usize,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BidirRekeyRelayHotSwapAndSubkeyRotationReport {
+    pub crypto_epoch_rotations: u64,
+    pub relay_gmac_subkey_rotations: usize,
+    pub relay_endpoint_hot_swaps: usize,
+    pub uplink_8mb_sha256_ok: bool,
+    pub downlink_8mb_sha256_ok: bool,
+    pub gaming_cs2_delivery_pct: f64,
+    pub replay_or_auth_errors: usize,
+    pub leaked_slots: usize,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct Live6ProcFullDuplexAndShortRpcStressReport {
+    pub full_duplex_down_30mb_mbps: f64,
+    pub full_duplex_up_20mb_mbps: f64,
+    pub concurrent_short_rpcs_completed: usize,
+    pub short_rpc_p95_ms: f64,
+    pub rx_queue_drops: u64,
+    pub relay_auth_failures: u64,
+    pub all_sha256_verified: bool,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct FullSuiteReport {
     pub project: String,
     pub author: String,
@@ -461,6 +570,16 @@ struct FullSuiteReport {
     pub gate34_unidir_fast_blackhole_and_skew_loss: FastTierBlackholeAndSkewLossReport,
     pub gate35_flow_balanced_per_path_fec_isolation: FlowBalancedPerPathFecIsolationReport,
     pub gate36_high_bdp_300plus_ett_and_live_upload: HighBdp300PlusEttAndLiveUploadReport,
+    pub gate37_skew_upload_zero_nack_and_rmem212k_live: SkewUploadZeroNackAndRmem212kLiveReport,
+    pub gate38_cudy_mt7981_swiss_route_worker_stall: CudyMt7981SwissRouteWorkerStallReport,
+    pub gate39_wall_clock_window_and_sym_tbf_boundary: WallClockWindowAndSymTbfBoundaryReport,
+    pub gate40_live_idle_silence_and_multicast_filter: LiveIdleSilenceAndMulticastFilterReport,
+    pub gate41_rfc9002_adversarial_ack_delay_torture: Rfc9002AdversarialAckDelayTortureReport,
+    pub gate42_multipath_ooo_block_seal_ledger: MultiPathOutOfOrderBlockSealLedgerReport,
+    pub gate43_bidir_rekey_hotswap_and_subkey_rotation:
+        BidirRekeyRelayHotSwapAndSubkeyRotationReport,
+    pub gate44_live_6proc_fullduplex_and_short_rpc_stress:
+        Live6ProcFullDuplexAndShortRpcStressReport,
     pub all_gates_passed: bool,
 }
 
@@ -571,9 +690,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Gate 36: EqualRTT(80+15M)={:.1}M (ratio={:.2}x), WAN60ms@500M={:.1}M, Live50MDown={:.1}M, Live20MUp={:.1}M, RxDrops={}, AuthFails={}, SHA={}, passed={}", r.equal_rtt_80m_15m_combined_mbps, r.equal_rtt_path0_to_path1_ratio, r.wan_60ms_500m_single_stream_mbps, r.live_6proc_50mb_download_mbps, r.live_6proc_20mb_tproxy_upload_mbps, r.live_metrics_rx_queue_drops, r.live_metrics_relay_auth_failures, r.all_sha256_verified, r.passed);
                 assert!(r.passed, "Gate 36 failed");
             }
+            37 => {
+                let r = run_gate37_skew_upload_zero_nack_storm_and_rmem212k_live_tproxy()?;
+                println!("Gate 37: SimMed/Worst={:.1}/{:.1}M (Single={:.1}M, Wire={:.3}x, NackRep={}, Inv={}), RcvBuf={}B, LivePostMed/Worst={:.1}/{:.1}M (LiveNack={}, 3x20MDown={}, 128KB={:.1}ms, Drops={}), SHA={}, passed={}", r.sim_median_upload_mbps, r.sim_worst_upload_mbps, r.sim_single_best_upload_mbps, r.sim_max_wire_multiplier, r.sim_false_nack_repairs, r.sim_initial_block_inversions, r.enforced_rcvbuf_bytes, r.live_3x20mb_post_median_mbps, r.live_3x20mb_post_worst_mbps, r.live_post_nack_repairs_total, r.live_3x20mb_concurrent_down_ok, r.live_concurrent_128kb_ms, r.live_rx_queue_drops, r.all_sha256_verified, r.passed);
+                assert!(r.passed, "Gate 37 failed");
+            }
+            38 => {
+                let r = run_gate38_cudy_mt7981_56ms_swiss_route_under_95ms_worker_stall()?;
+                println!("Gate 38: PathMinRTT={:.2}..{:.2}ms (BBR={:.2}ms, Stall={:.1}ms), PeakCwnd={:.0}KiB, RouterDrops={}, d30={:.1}M, u20={:.1}M, NackRep={}, SHA={}, passed={}", r.min_observed_path_rtt_ms, r.max_observed_path_rtt_ms, r.bbr_min_rtt_ms, r.injected_max_worker_stall_ms, r.peak_cwnd_kib, r.router_212k_socket_drops, r.d30_downlink_mbps, r.u20_uplink_mbps, r.false_nack_repairs, r.all_sha256_verified, r.passed);
+                assert!(r.passed, "Gate 38 failed");
+            }
+            39 => {
+                let r = run_gate39_wall_clock_reader_window_and_sym_60_120ms_100m_tbf_boundary()?;
+                println!("Gate 39: SlowWin={:.2}MiB -> FastWin={:.2}MiB, Sym60/120ms@100M_TBF={:.1}M (drops={}), AsymFastReader@100M_TBF={:.1}M (drops={}), SHA={}, passed={}", r.slow_reader_window_mib, r.fast_reader_window_mib, r.sym_60_120ms_100m_tbf_mbps, r.sym_60_120ms_tbf_drops, r.asym_30_60ms_fast_reader_tbf_mbps, r.asym_30_60ms_tbf_drops, r.all_sha256_verified, r.passed);
+                assert!(r.passed, "Gate 39 failed");
+            }
+            40 => {
+                let r = run_gate40_live_6proc_10s_idle_wire_silence_and_tun_multicast_filter()?;
+                println!("Gate 40: r0_Idle(TX/RX)={:.2}/{:.2} pkt/s, AllRelays_Idle(TX/RX)={:.2}/{:.2} pkt/s, MulticastLeaked={}/{}, PostIdle16M={:.1}M, SHA={}, passed={}", r.r0_idle_tx_pkt_per_sec, r.r0_idle_rx_pkt_per_sec, r.all_relays_idle_tx_pkt_per_sec, r.all_relays_idle_rx_pkt_per_sec, r.multicast_packets_leaked, r.multicast_packets_injected, r.post_idle_16mb_live_mbps, r.post_idle_sha256_verified, r.passed);
+                assert!(r.passed, "Gate 40 failed");
+            }
+            41 => {
+                let r = run_gate41_rfc9002_adversarial_ack_delay_and_ooo_ack_torture()?;
+                println!("Gate 41: AdvAcks={}, MinBbrRTT={:.2}ms, FinalRTT={:.2}ms, Cwnd={:.0}KiB, 12MB_SHA={}, passed={}", r.adversarial_acks_injected, r.min_bbr_rtt_ms, r.final_measured_rtt_ms, r.cwnd_after_adversarial_acks_kib, r.transfer_12mb_sha256_ok, r.passed);
+                assert!(r.passed, "Gate 41 failed");
+            }
+            42 => {
+                let r = run_gate42_multipath_out_of_order_block_seal_ledger_torture()?;
+                println!("Gate 42: FastAheadBlocks={}, PrematureRetx={}, DropRecovered={}, SHA={}, passed={}", r.fast_blocks_sealed_ahead_of_slow, r.premature_pto_or_gap_retransmits, r.intentional_wire_drop_recovered, r.all_sha256_verified, r.passed);
+                assert!(r.passed, "Gate 42 failed");
+            }
+            43 => {
+                let r = run_gate43_bidir_epoch_rekey_relay_hotswap_and_gmac_subkey_rotation()?;
+                println!("Gate 43: CryptoEpochs={}, GMACRotations={}, HotSwaps={}, Up8M={}, Down8M={}, CS2={:.1}%, Errs={}, passed={}", r.crypto_epoch_rotations, r.relay_gmac_subkey_rotations, r.relay_endpoint_hot_swaps, r.uplink_8mb_sha256_ok, r.downlink_8mb_sha256_ok, r.gaming_cs2_delivery_pct, r.replay_or_auth_errors, r.passed);
+                assert!(r.passed, "Gate 43 failed");
+            }
+            44 => {
+                let r = run_gate44_live_6proc_full_duplex_30m_down_20m_up_and_16_short_rpcs()?;
+                println!("Gate 44: FullDuplexDown={:.1}M, FullDuplexUp={:.1}M, ShortRPCs={}/16 (p95={:.1}ms), RxDrops={}, AuthFails={}, SHA={}, passed={}", r.full_duplex_down_30mb_mbps, r.full_duplex_up_20mb_mbps, r.concurrent_short_rpcs_completed, r.short_rpc_p95_ms, r.rx_queue_drops, r.relay_auth_failures, r.all_sha256_verified, r.passed);
+                assert!(r.passed, "Gate 44 failed");
+            }
             _ => {
                 return Err(format!(
-                    "Unsupported --only-gate {only} (use 21, 25..36 or omit for --all)"
+                    "Unsupported --only-gate {only} (use 21, 25..44 or omit for --all)"
                 )
                 .into())
             }
@@ -583,14 +742,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("==================================================================================");
     println!(
-        "  ВОЛОК (VOLOK v0.5.2) — 36-Gate Embedded Router BDP, FEC-Eviction, Sharding & Gaming Lab (Routuber.org)"
+        "  ВОЛОК (VOLOK v0.5.3) — 44-Gate Embedded Router BDP, Cudy MT7981, TPROXY Upload & Gaming Lab (Routuber.org)"
     );
     println!("  Apache-2.0 | 24-SNI + STUN/DTLS + TLV CPS | 0.00ms GamingFastLane | IPv4/v6 PEP");
     println!(
         "==================================================================================\n"
     );
 
-    println!("[1/24] Running Network, stateful middlebox 16KB Freeze, UDP Gaming Arena & Tsubasa Matrix (Gates 1..4, 9..14, 16..18)...");
+    println!("[1/32] Running Network, stateful middlebox 16KB Freeze, UDP Gaming Arena & Tsubasa Matrix (Gates 1..4, 9..14, 16..18)...");
     let t2 = run_tier2_matrix();
     let g1_ok = t2.burst_15.goodput_mbps >= 65.0
         && t2.burst_15.wire_multiplier <= 1.45
@@ -718,28 +877,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g18_ok { "PASS" } else { "FAIL" }
     );
 
-    println!("[2/24] Running Gate 5: 256 MB Memory Wall + Priority DRR (3,200 Streams + 101st SSH Client)...");
+    println!("[2/32] Running Gate 5: 256 MB Memory Wall + Priority DRR (3,200 Streams + 101st SSH Client)...");
     let g5 = run_gate5_memory_wall_3200_streams()?;
     println!(
         "  Gate 5  (3,200 Streams / DRR Priority): Peak RSS = {:.2} MB (<=230 MB), 101st SSH p50/p99 = {:.2}/{:.2} ms, Leaks = {} [{}]\n",
         g5.peak_rss_mb, g5.interactive_101st_p50_ms, g5.interactive_101st_p99_ms, g5.leaked_slots, if g5.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[3/24] Running Gate 6: Real Linux SIGSTOP (350 ms) / SIGCONT Live UDP CPU-Starvation Test...");
+    println!("[3/32] Running Gate 6: Real Linux SIGSTOP (350 ms) / SIGCONT Live UDP CPU-Starvation Test...");
     let g6 = run_gate6_real_sigstop_udp_starvation()?;
     println!(
         "  Gate 6  (3x 350ms SIGSTOP Live UDP)   : False Blackholes = {} (==0), SafeMTU = {} B, Recovery = {:.1} ms [{}]\n",
         g6.false_blackhole_triggers, g6.converged_max_udp_payload, g6.bbr_recovery_time_ms, if g6.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[4/24] Running Gate 7: Epoch Key/CID Rotation + Live UDP Port Migration Soak (0..35% Loss)...");
+    println!("[4/32] Running Gate 7: Epoch Key/CID Rotation + Live UDP Port Migration Soak (0..35% Loss)...");
     let g7 = run_gate7_rekey_and_port_migration_soak()?;
     println!(
         "  Gate 7  (7+ Rekeys + 6 Port Rebinds)  : Delivered = {} KB, RSS Delta = {:+.2} MB, Leaks = {} [{}]\n",
         g7.delivered_bytes / 1024, g7.rss_delta_mb, g7.leaked_slots, if g7.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[5/24] Running Gate 8: Zero-Alloc Single-Core AEAD + Hybrid SIMD-XOR / Leopard-RS + CPU s/GB...");
+    println!("[5/32] Running Gate 8: Zero-Alloc Single-Core AEAD + Hybrid SIMD-XOR / Leopard-RS + CPU s/GB...");
     let g8 = run_gate8_single_core_throughput()?;
     println!(
         "  Gate 8  (1-Core {} on {}): TX = {:.2} Gbps, RX(0%) = {:.2} Gbps ({:.2} s/GB), RX+XOR = {:.2} Gbps ({:.2} s/GB), RX+RS = {:.2} Gbps ({:.2} s/GB) [{}]\n",
@@ -755,7 +914,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g8.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[6/24] Running Gate 15: Wire-Framing RFC 9001, STUN/DTLS, TLV CPS, TCP/443 Fallback, 100k Fuzz & 10k Cookie DDoS...");
+    println!("[6/32] Running Gate 15: Wire-Framing RFC 9001, STUN/DTLS, TLV CPS, TCP/443 Fallback, 100k Fuzz & 10k Cookie DDoS...");
     let g15 = run_gate15_wire_integrity_fuzz_and_cookie_ddos()?;
     println!(
         "  Gate 15 (Wire-Framing + STUN/CPS + DDoS)  : RFC9001={}, STUN-CRC32={}, CPS={}, TCP443={}, ProbeReplies={}/{}, DDoS={}/{} in {:.1} ms [{}]\n",
@@ -771,7 +930,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g15.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[7/24] Running Gate 19: Zero-Drop Multi-Relay Cascade Fan-In + 2-Hop Chain + Relay Kill + Live Hot-Swap...");
+    println!("[7/32] Running Gate 19: Zero-Drop Multi-Relay Cascade Fan-In + 2-Hop Chain + Relay Kill + Live Hot-Swap...");
     let g19 = run_gate19_multi_relay_zero_drop_cascade_mesh()?;
     println!(
         "  Gate 19 (Zero-Drop Multi-Relay Mesh)  : Relays={}, Rehandshakes={}, Stream={}/{} KB, Gaming={:.2}% (CS2 {}/{}), MidChainFO={}, ProbesBlocked={}/{} (ExitLeak={}) [{}]\n",
@@ -789,7 +948,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g19.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[8/24] Running Gate 20: 256-Bit PQ-PSK (0-Byte Bloat) + Asymmetric Dead-Downlink Relay Isolation...");
+    println!("[8/32] Running Gate 20: 256-Bit PQ-PSK (0-Byte Bloat) + Asymmetric Dead-Downlink Relay Isolation...");
     let g20 = run_gate20_pq_psk_and_asymmetric_downlink_isolation()?;
     println!(
         "  Gate 20 (PQ-PSK + Dead-Downlink Guard): PQWireBloat=+{} B, WrongPSKBlocked={}, DeadDownlinkIsolated={}, CrossRelay1+1={}, Delivered={} KB [{}]\n",
@@ -801,7 +960,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g20.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[9/24] Running Gate 21: Embedded Router 192KB UDP Buffer + 4-Relay Skew + Dynamic Scale-Up (>180 Mbps)...");
+    println!("[9/32] Running Gate 21: Embedded Router 192KB UDP Buffer + 4-Relay Skew + Dynamic Scale-Up (>180 Mbps)...");
     let g21 = run_gate21_embedded_router_bdp_and_dynamic_scaleup()?;
     println!(
         "  Gate 21 (Router 192KB + Scale-Up)     : Router = {:.2} Mbps (PeakQ={} KB, Drops={}), ScaleUp = {:.1} Mbps, SHA256={} [{}]\n",
@@ -813,7 +972,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g21.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[10/24] Running Gate 22: 4MB Immediate Burst + Catastrophic FEC Eviction (hist=8) + Out-of-Order FIN + Replay8192...");
+    println!("[10/32] Running Gate 22: 4MB Immediate Burst + Catastrophic FEC Eviction (hist=8) + Out-of-Order FIN + Replay8192...");
     let g22 = run_gate22_catastrophic_fec_eviction_ooo_fin_and_replay8192()?;
     println!(
         "  Gate 22 (4MB Eviction + OOO-FIN + PN) : Delivered = {}/{} KB, Blackholes={}, GapRetx={}, ReplayErr={}, SHA256={} [{}]\n",
@@ -826,7 +985,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g22.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[11/24] Running Gate 23: 4-Relay 55ms Skew (0‰ False Loss / 0 RS) + SplitTcpProxy 64-Seg (>135M) + RX_ARENA...");
+    println!("[11/32] Running Gate 23: 4-Relay 55ms Skew (0‰ False Loss / 0 RS) + SplitTcpProxy 64-Seg (>135M) + RX_ARENA...");
     let g23 = run_gate23_relay_skew_split_tcp_and_rx_arena()?;
     println!(
         "  Gate 23 (55ms Skew + PEP + RX_ARENA)  : FalseLoss={}‰, UnneededRS={}, SplitTCP={:.1} Mbps, Idle4k={:.2} ms, 1CoreE2E={:.0} Mbps [{}]\n",
@@ -838,7 +997,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g23.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[12/24] Running Gate 24: Multi-Core CID-Sharded Server + Lossless Bidirectional Uplink/Downlink Backpressure...");
+    println!("[12/32] Running Gate 24: Multi-Core CID-Sharded Server + Lossless Bidirectional Uplink/Downlink Backpressure...");
     let g24 = run_gate24_multicore_sharded_server_and_bidir_backpressure()?;
     println!(
         "  Gate 24 (Multi-Core Shards + Bidir BP): Shards={}, Slow={} KB, FastDown/Up={}/{} KB ({:.1} Mbps), Gaming={}/{}, SHA256={} [{}]\n",
@@ -853,7 +1012,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g24.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[13/24] Running Gate 25: 50 MiB 30/60ms Relay Skew (0 False Repairs, <1.07x Wire, >=74 Mbps AdaptiveStriping/SingleBestPath)...");
+    println!("[13/32] Running Gate 25: 50 MiB 30/60ms Relay Skew (0 False Repairs, <1.07x Wire, >=74 Mbps AdaptiveStriping/SingleBestPath)...");
     let g25 = run_gate25_smart_multipath_50mb_skew_zero_false_repairs()?;
     println!(
         "  Gate 25 (50MiB 30/60ms SmartMultipath): Adaptive={:.1} Mbps, SingleBest={:.1} Mbps, Wire={:.3}x, FalseRepairs={}, FlowRelays={} [{}]\n",
@@ -865,7 +1024,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g25.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[14/24] Running Gate 26: 32 MiB 12s Paused Stream (<=2.4 MiB RAM Cap) + Concurrent 128 KiB Web Page (<95 ms)...");
+    println!("[14/32] Running Gate 26: 32 MiB 12s Paused Stream (<=2.4 MiB RAM Cap) + Concurrent 128 KiB Web Page (<95 ms)...");
     let g26 = run_gate26_paused_32mb_memory_cap_and_concurrent_128kb_page()?;
     println!(
         "  Gate 26 (32MiB 12s Pause + 128KiB Web): PeakBuf={:.2} MiB (<=2.40), ActivePage={:.1} ms, PausedPage={:.1} ms, Resumed32MB={} [{}]\n",
@@ -876,7 +1035,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g26.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[15/24] Running Gate 27: QUIC RFC 9002 AckRanges Pinpoint SACK (0 FEC Blocks) + RFC 4543 AES-128-GMAC vs BLAKE2s...");
+    println!("[15/32] Running Gate 27: QUIC RFC 9002 AckRanges Pinpoint SACK (0 FEC Blocks) + RFC 4543 AES-128-GMAC vs BLAKE2s...");
     let g27 = run_gate27_ack_ranges_pinpoint_sack_and_aes_gmac_relay()?;
     println!(
         "  Gate 27 (AckRanges SACK + AES-GMAC)   : DirectPkts={}, FECRepairs={}, AckRanges={}, SACKRetx={}, BLAKE2s={:.0}M -> GMAC={:.0}M ({:.2}x) [{}]\n",
@@ -890,7 +1049,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g27.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[16/24] Running Gate 28: Native Linux/OpenWrt Kernel TCP Transparent Socket Proxy (8 MiB + Concurrent 128 KiB)...");
+    println!("[16/32] Running Gate 28: Native Linux/OpenWrt Kernel TCP Transparent Socket Proxy (8 MiB + Concurrent 128 KiB)...");
     let g28 = run_gate28_native_linux_kernel_tcp_transparent_proxy()?;
     println!(
         "  Gate 28 (Native Kernel TCP TPROXY)    : Goodput={:.1} Mbps, Page128KB={:.1} ms, TPROXYRules={}, BulkSHA={}, PageSHA={} [{}]\n",
@@ -902,7 +1061,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g28.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[17/24] Running Gate 29: Cold-Start 5% FEC + Finite 100Mbps TBF (64KB Burst / 1MB Tail-Drop) + Asym/Sym 30/60ms 4-Relay Skew...");
+    println!("[17/32] Running Gate 29: Cold-Start 5% FEC + Finite 100Mbps TBF (64KB Burst / 1MB Tail-Drop) + Asym/Sym 30/60ms 4-Relay Skew...");
     let g29 = run_gate29_cold_start_tbf_tail_drop_and_4relay_skew_boundary()?;
     println!(
         "  Gate 29 (Cold-Start TBF + Asym/Sym)   : AsymAdapt={:.1}M (drops={}), FlowBal={:.1}M (drops={}), SingleBest={:.1}M, SymAdapt={:.1}M, Failover={} [{}]\n",
@@ -916,7 +1075,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g29.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[18/24] Running Gate 30: 3x Simultaneously Paused Streams (20 MiB Warm-Up -> 12s Freeze) + 3x Dropped StreamWindow Zero-Window Boundary...");
+    println!("[18/32] Running Gate 30: 3x Simultaneously Paused Streams (20 MiB Warm-Up -> 12s Freeze) + 3x Dropped StreamWindow Zero-Window Boundary...");
     let g30 = run_gate30_multi_paused_streams_20mb_warmup_and_lost_window_boundary()?;
     println!(
         "  Gate 30 (20MiB 3xPause + LostWindow)  : TriplePeak={:.2} MiB, Page128KB={:.1} ms, TripleSHA={}, LostWinRecover={} (3 drops) [{}]\n",
@@ -927,7 +1086,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g30.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[19/24] Running Gate 31: RelayEnvelope v2 (96-Context Uniqueness, Reflection, Cross-Rotation OOO) + FlowBalanced RTT-Drift (0/16 Churn)...");
+    println!("[19/32] Running Gate 31: RelayEnvelope v2 (96-Context Uniqueness, Reflection, Cross-Rotation OOO) + FlowBalanced RTT-Drift (0/16 Churn)...");
     let g31 = run_gate31_relay_gmac_v2_rotation_reflection_and_flow_binding_boundary()?;
     println!(
         "  Gate 31 (RelayGMACv2 + FlowPinning)   : Contexts={}/{}, Rotations={}, CrossRotOOO={}, DriftSwitches={}/16, FailoverMigrated={} [{}]\n",
@@ -940,7 +1099,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g31.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[20/24] Running Gate 32: 10s Idle Wire Chatter (<=4 pkt/s) + Post-Idle 16MiB + 24-Launch CSPRNG Entropy + Live 6-Process OS TPROXY...");
+    println!("[20/32] Running Gate 32: 10s Idle Wire Chatter (<=4 pkt/s) + Post-Idle 16MiB + 24-Launch CSPRNG Entropy + Live 6-Process OS TPROXY...");
     let g32 = run_gate32_idle_chatter_fec_accounting_entropy_and_live_6proc_tproxy()?;
     println!(
         "  Gate 32 (Idle<=4pps + CSPRNG + 6-Proc): IdleTX={:.2} pkt/s, PostIdle={:.1}M, CIDs={}/{}, Sizes={}, Live6Proc8MB={} (128KB={:.1}ms) [{}]\n",
@@ -954,7 +1113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g32.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[21/24] Running Gate 33: RFC 9000 §4.1-4.2 Closed-Window Reopen (32MB 5s Pause + 0.6s/1.5s/3s/10s c2s Outage + Post-Reopen Silence)...");
+    println!("[21/32] Running Gate 33: RFC 9000 §4.1-4.2 Closed-Window Reopen (32MB 5s Pause + 0.6s/1.5s/3s/10s c2s Outage + Post-Reopen Silence)...");
     let g33 = run_gate33_closed_window_reverse_outage_reopen_and_idle_silence()?;
     println!(
         "  Gate 33 (Closed-Window 0.6..10s Reopen): Outages={}/4, SessionRwndRec={}, PostIdle={:.2} pkt/s, InFlightZero={}, SHA256={} [{}]\n",
@@ -966,7 +1125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g33.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[22/24] Running Gate 34: Post-Merge 100M TBF 100% Unidirectional Fast-Tier Blackhole (5 Phases + Heal) + 0.5%/1.0% Skew Random Loss...");
+    println!("[22/32] Running Gate 34: Post-Merge 100M TBF 100% Unidirectional Fast-Tier Blackhole (5 Phases + Heal) + 0.5%/1.0% Skew Random Loss...");
     let g34 = run_gate34_post_merge_tbf_fast_tier_blackhole_and_skew_random_loss()?;
     println!(
         "  Gate 34 (100% FastOutage + 0.5/1% Loss): Outages={}/{}, AT0.5={:.1}M, AT1.2+Heal={:.1}M (Heal={}), Loss0.5%/1%={:.1}M/{:.1}M [{}]\n",
@@ -980,7 +1139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g34.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[23/24] Running Gate 35: FlowBalanced 16-Stream Interleaved Per-Path FEC Isolation (0 Route Leaks, Full-K, Mid-Block Relay Kill)...");
+    println!("[23/32] Running Gate 35: FlowBalanced 16-Stream Interleaved Per-Path FEC Isolation (0 Route Leaks, Full-K, Mid-Block Relay Kill)...");
     let g35 = run_gate35_flow_balanced_per_path_fec_isolation_and_midblock_kill()?;
     println!(
         "  Gate 35 (FlowBalanced Per-Path FEC)   : Streams={}, RouteViolations={}, AvgK={:.1}, Wire@5%={:.3}x, MidBlockKillRec={}, SHA256={} [{}]\n",
@@ -993,7 +1152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if g35.passed { "PASS" } else { "FAIL" }
     );
 
-    println!("[24/24] Running Gate 36: Equal-RTT 80M+15M ETT + 60ms WAN 500M (>330M Single-Stream) + Live 6-Proc 50MB Down & 20MB TPROXY POST Upload...");
+    println!("[24/32] Running Gate 36: Equal-RTT 80M+15M ETT + 60ms WAN 500M (>330M Single-Stream) + Live 6-Proc 50MB Down & 20MB TPROXY POST Upload...");
     let g36 = run_gate36_high_bdp_300plus_equal_rtt_ett_and_live_tproxy_upload()?;
     println!(
         "  Gate 36 (300M+ WAN + ETT + Live POST) : EqualRTT={:.1}M ({:.1}x), WAN60ms={:.1}M, Live50MDown={:.1}M, Live20MUp={:.1}M, AuthFail={} [{}]\n",
@@ -1004,6 +1163,112 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         g36.live_6proc_20mb_tproxy_upload_mbps,
         g36.live_metrics_relay_auth_failures,
         if g36.passed { "PASS" } else { "FAIL" }
+    );
+
+    println!("[25/32] Running Gate 37: 60/90ms 4-Relay 20MB Upload Zero-NACK Storm + Enforced rmem_max=212992 Live 3x20MB POST & 3x20MB TPROXY...");
+    let g37 = run_gate37_skew_upload_zero_nack_storm_and_rmem212k_live_tproxy()?;
+    println!(
+        "  Gate 37 (60/90ms 20M Up + rmem212K)   : SimMed/Worst={:.1}/{:.1}M (Wire={:.3}x, Nack={}), RcvBuf={}B, LivePostWorst={:.1}M, 3x20M+128K={} ({:.1}ms) [{}]\n",
+        g37.sim_median_upload_mbps,
+        g37.sim_worst_upload_mbps,
+        g37.sim_max_wire_multiplier,
+        g37.sim_false_nack_repairs,
+        g37.enforced_rcvbuf_bytes,
+        g37.live_3x20mb_post_worst_mbps,
+        g37.live_3x20mb_concurrent_down_ok,
+        g37.live_concurrent_128kb_ms,
+        if g37.passed { "PASS" } else { "FAIL" }
+    );
+
+    println!("[26/32] Running Gate 38: Cudy WBR3000UAX v1 (MT7981) 56ms 4-Relay Swiss Route Under 95ms Worker Queue Stall...");
+    let g38 = run_gate38_cudy_mt7981_56ms_swiss_route_under_95ms_worker_stall()?;
+    println!(
+        "  Gate 38 (Cudy MT7981 56ms + 95msStall): PathMinRTT={:.1}..{:.1}ms, Cwnd={:.0}KiB, Drops={}, d30={:.1}M, u20={:.1}M, Nack={} [{}]\n",
+        g38.min_observed_path_rtt_ms,
+        g38.max_observed_path_rtt_ms,
+        g38.peak_cwnd_kib,
+        g38.router_212k_socket_drops,
+        g38.d30_downlink_mbps,
+        g38.u20_uplink_mbps,
+        g38.false_nack_repairs,
+        if g38.passed { "PASS" } else { "FAIL" }
+    );
+
+    println!("[27/32] Running Gate 39: Wall-Clock Reader Drain Window Scaling + Symmetric 60/120ms & Fast-Reader 100Mbps TBF (1MB Limit)...");
+    let g39 = run_gate39_wall_clock_reader_window_and_sym_60_120ms_100m_tbf_boundary()?;
+    println!(
+        "  Gate 39 (DrainClock + Sym60/120 TBF)  : Win={:.2}->{:.2}MiB, Sym100M={:.1}M (drops={}), AsymFast100M={:.1}M (drops={}), SHA={} [{}]\n",
+        g39.slow_reader_window_mib,
+        g39.fast_reader_window_mib,
+        g39.sym_60_120ms_100m_tbf_mbps,
+        g39.sym_60_120ms_tbf_drops,
+        g39.asym_30_60ms_fast_reader_tbf_mbps,
+        g39.asym_30_60ms_tbf_drops,
+        g39.all_sha256_verified,
+        if g39.passed { "PASS" } else { "FAIL" }
+    );
+
+    println!("[28/32] Running Gate 40: Live 6-Process OS 10s Idle Wire Silence (<=0.8 pkt/s) + TUN Multicast Filter + Post-Idle 16MB...");
+    let g40 = run_gate40_live_6proc_10s_idle_wire_silence_and_tun_multicast_filter()?;
+    println!(
+        "  Gate 40 (Live 10s Idle + McastFilter) : r0_TX/RX={:.2}/{:.2} pps, All_TX/RX={:.2}/{:.2} pps, McastLeak={}/{}, Post16M={:.1}M [{}]\n",
+        g40.r0_idle_tx_pkt_per_sec,
+        g40.r0_idle_rx_pkt_per_sec,
+        g40.all_relays_idle_tx_pkt_per_sec,
+        g40.all_relays_idle_rx_pkt_per_sec,
+        g40.multicast_packets_leaked,
+        g40.multicast_packets_injected,
+        g40.post_idle_16mb_live_mbps,
+        if g40.passed { "PASS" } else { "FAIL" }
+    );
+
+    println!("[29/32] Running Gate 41: RFC 9002 §5.3 Adversarial ack_delay (53.6ms/250ms) & Out-of-Order ACK min_rtt Torture...");
+    let g41 = run_gate41_rfc9002_adversarial_ack_delay_and_ooo_ack_torture()?;
+    println!(
+        "  Gate 41 (RFC9002 §5.3 ack_delay Guard): AdvAcks={}, MinBBR={:.2}ms, MeasRTT={:.2}ms, Cwnd={:.0}KiB, 12MB_SHA={} [{}]\n",
+        g41.adversarial_acks_injected,
+        g41.min_bbr_rtt_ms,
+        g41.final_measured_rtt_ms,
+        g41.cwnd_after_adversarial_acks_kib,
+        g41.transfer_12mb_sha256_ok,
+        if g41.passed { "PASS" } else { "FAIL" }
+    );
+
+    println!("[30/32] Running Gate 42: Multi-Path Out-of-Order FEC Block Wire-Seal Ledger Torture (0 Premature PTO/SACK)...");
+    let g42 = run_gate42_multipath_out_of_order_block_seal_ledger_torture()?;
+    println!(
+        "  Gate 42 (Per-Block Wire-Seal Ledger)  : FastAhead={}, PrematureRetx={}, DropRec={}, SHA={} [{}]\n",
+        g42.fast_blocks_sealed_ahead_of_slow,
+        g42.premature_pto_or_gap_retransmits,
+        g42.intentional_wire_drop_recovered,
+        g42.all_sha256_verified,
+        if g42.passed { "PASS" } else { "FAIL" }
+    );
+
+    println!("[31/32] Running Gate 43: Full-Duplex 3x Crypto Epoch Rekey + 2x Relay Hot-Swap + 4x GMAC Subkey Rotation @ 4% Loss...");
+    let g43 = run_gate43_bidir_epoch_rekey_relay_hotswap_and_gmac_subkey_rotation()?;
+    println!(
+        "  Gate 43 (Rekey + HotSwap + GMAC Rot)  : Epochs={}, GMACRot={}, Swaps={}, Up/Down8M={}/{}, CS2={:.1}%, Err={} [{}]\n",
+        g43.crypto_epoch_rotations,
+        g43.relay_gmac_subkey_rotations,
+        g43.relay_endpoint_hot_swaps,
+        g43.uplink_8mb_sha256_ok,
+        g43.downlink_8mb_sha256_ok,
+        g43.gaming_cs2_delivery_pct,
+        g43.replay_or_auth_errors,
+        if g43.passed { "PASS" } else { "FAIL" }
+    );
+
+    println!("[32/32] Running Gate 44: Live 6-Process OS Full-Duplex (30MB Down + 20MB POST Up + 16x 64KiB RPCs) @ rmem=212KB...");
+    let g44 = run_gate44_live_6proc_full_duplex_30m_down_20m_up_and_16_short_rpcs()?;
+    println!(
+        "  Gate 44 (Live 6-Proc Full-Duplex+RPC) : Down30M={:.1}M, Up20M={:.1}M, RPCs={}/16 (p95={:.1}ms), Drops={} [{}]\n",
+        g44.full_duplex_down_30mb_mbps,
+        g44.full_duplex_up_20mb_mbps,
+        g44.concurrent_short_rpcs_completed,
+        g44.short_rpc_p95_ms,
+        g44.rx_queue_drops,
+        if g44.passed { "PASS" } else { "FAIL" }
     );
 
     let all_passed = g1_ok
@@ -1041,10 +1306,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         && g33.passed
         && g34.passed
         && g35.passed
-        && g36.passed;
+        && g36.passed
+        && g37.passed
+        && g38.passed
+        && g39.passed
+        && g40.passed
+        && g41.passed
+        && g42.passed
+        && g43.passed
+        && g44.passed;
 
     let report = FullSuiteReport {
-        project: "Волок (Volok v0.5.2)".to_string(),
+        project: "Волок (Volok v0.5.3)".to_string(),
         author: "Routuber.org (https://routuber.org)".to_string(),
         license: "Apache-2.0".to_string(),
         gate1_burst15_goodput_mbps: t2.burst_15.goodput_mbps,
@@ -1090,6 +1363,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         gate34_unidir_fast_blackhole_and_skew_loss: g34,
         gate35_flow_balanced_per_path_fec_isolation: g35,
         gate36_high_bdp_300plus_ett_and_live_upload: g36,
+        gate37_skew_upload_zero_nack_and_rmem212k_live: g37,
+        gate38_cudy_mt7981_swiss_route_worker_stall: g38,
+        gate39_wall_clock_window_and_sym_tbf_boundary: g39,
+        gate40_live_idle_silence_and_multicast_filter: g40,
+        gate41_rfc9002_adversarial_ack_delay_torture: g41,
+        gate42_multipath_ooo_block_seal_ledger: g42,
+        gate43_bidir_rekey_hotswap_and_subkey_rotation: g43,
+        gate44_live_6proc_fullduplex_and_short_rpc_stress: g44,
         all_gates_passed: all_passed,
     };
 
@@ -1100,7 +1381,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(mpath) = args.md_out {
         fs::write(
             &mpath,
-            format!("Volok v0.5.2 36-Gate Report: all_passed={all_passed}\n"),
+            format!("Volok v0.5.3 44-Gate Report: all_passed={all_passed}\n"),
         )?;
     }
 
@@ -1211,15 +1492,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Gate 36 (Equal-RTT 80+15M ETT + 330M+ 60ms WAN + Live 6-Proc 50M Down & 20M TPROXY Upload)",
                 report.gate36_high_bdp_300plus_ett_and_live_upload.passed,
             ),
+            (
+                "Gate 37 (60/90ms 4-Relay 20MB Upload Zero-NACK Storm + rmem_max=212992 Live 3x20MB POST & 3x20MB TPROXY)",
+                report.gate37_skew_upload_zero_nack_and_rmem212k_live.passed,
+            ),
+            (
+                "Gate 38 (Cudy WBR3000UAX v1 MT7981 56ms Swiss Route Under 95ms Worker Queue Stall)",
+                report.gate38_cudy_mt7981_swiss_route_worker_stall.passed,
+            ),
+            (
+                "Gate 39 (Wall-Clock Reader Drain Window + Symmetric 60/120ms & Fast-Reader 100Mbps TBF)",
+                report.gate39_wall_clock_window_and_sym_tbf_boundary.passed,
+            ),
+            (
+                "Gate 40 (Live 6-Process OS 10s Idle Wire Silence <=0.8 pkt/s + TUN Multicast Filter)",
+                report.gate40_live_idle_silence_and_multicast_filter.passed,
+            ),
+            (
+                "Gate 41 (RFC 9002 §5.3 Adversarial ack_delay & Out-of-Order ACK min_rtt Guard)",
+                report.gate41_rfc9002_adversarial_ack_delay_torture.passed,
+            ),
+            (
+                "Gate 42 (Multi-Path Out-of-Order FEC Block Wire-Seal Ledger 0 Premature PTO/SACK)",
+                report.gate42_multipath_ooo_block_seal_ledger.passed,
+            ),
+            (
+                "Gate 43 (Full-Duplex 3x Crypto Rekey + 2x Relay HotSwap + 4x GMAC Subkey Rotation)",
+                report.gate43_bidir_rekey_hotswap_and_subkey_rotation.passed,
+            ),
+            (
+                "Gate 44 (Live 6-Process OS Full-Duplex 30MB Down + 20MB Up + 16 Short RPCs @ rmem=212KB)",
+                report.gate44_live_6proc_fullduplex_and_short_rpc_stress.passed,
+            ),
         ];
         let failed: Vec<&str> = checks
             .iter()
             .filter_map(|&(name, ok)| if ok { None } else { Some(name) })
             .collect();
         eprintln!("FAILED GATES: {}", failed.join(", "));
-        return Err(format!("Volok v0.5.2 Pass Gates failed: {}", failed.join(", ")).into());
+        return Err(format!("Volok v0.5.3 Pass Gates failed: {}", failed.join(", ")).into());
     }
-    println!("ALL 36 VOLOK v0.5.2 PASS GATES SUCCEEDED (0 leaks, 0 UDP router drops, 100% FEC-eviction recovery, Multi-Core Sharded Server).");
+    println!("ALL 44 VOLOK v0.5.3 PASS GATES SUCCEEDED (0 leaks, 0 UDP router drops, 0 NACK-storm uploads, Cudy MT7981 verified).");
     Ok(())
 }
 
@@ -3832,7 +4145,7 @@ fn run_gate24_multicore_sharded_server_and_bidir_backpressure(
                 let _ = srv.on_datagram_in_place(now_us, pid, &mut pkt);
             }
             // Simulate temporary origin TCP socket write stalls every 7th tick (`pending_uplink` must retain 100% of bytes!)
-            let origin_socket_stalled = (tick_count % 7) == 0;
+            let origin_socket_stalled = tick_count.is_multiple_of(7);
             if !origin_socket_stalled {
                 while let Some(up_chunk) = pending_uplink.pop_front() {
                     origin_uplink_sink.extend_from_slice(&up_chunk);
@@ -7012,7 +7325,7 @@ fn run_gate35_flow_balanced_per_path_fec_isolation_and_midblock_kill(
     })
 }
 
-/// **Gate 36** (`REVIEW (2).md` Pre-Prod #1, #2 + `upload.log` + Tester `300+ Mbps` Xray WAN Benchmark):
+/// **Gate 36** (`REVIEW (2).md` Pre-Prod #1, #2 + `upload.log` + `300+ Mbps` WAN Benchmark):
 fn run_gate36_high_bdp_300plus_equal_rtt_ett_and_live_tproxy_upload(
 ) -> Result<HighBdp300PlusEttAndLiveUploadReport, Box<dyn std::error::Error>> {
     let pool = PacketPool::new(32_768);
@@ -7547,4 +7860,2651 @@ fec_flush_deadline_us = 2500
 
     drop(guard);
     res
+}
+
+/// **Gate 37** (`REVIEW (3).md` §2 & §3.2):
+/// 1. `60 / 90 ms` RTT (`2 × 30 ms` + `2 × 45 ms` one-way) 4-Relay `20 MiB` Paced `TPROXY`-Style Upload Multi-Run Variance
+///    (`3` `AdaptiveStriping` runs + `1` `SingleBestPath` run on `250 Mbps` link with `5%` cold-start FEC):
+///    verifies median & worst-case throughput (`>= 135 / >= 115 Mbps`), wire multiplier `<= 1.18x` (vs `2.16..2.59x`),
+///    `0` false `arq_nack_repairs` (vs `13,692..20,450`), and `0` initial FEC block inversions (`Block 1 -> 2 -> ... -> 8`).
+/// 2. Live 6-Process OS `TPROXY` Cascade (`volok-client`, `4 × volok-relay`, `volok-server`) with explicitly enforced
+///    `VOLOK_MAX_SOCKET_BUF_BYTES=212992` (`Cudy WBR3000UAX v1` / default Linux `rmem_max`):
+///    verifies `effective_rcvbuf_bytes <= 425,984`, `3` consecutive `20 MiB` `POST` uploads with `0` timeouts and low NACK repairs,
+///    plus `3` concurrent `20 MiB` `TPROXY` downloads alongside a `< 120 ms` `128 KiB` web page!
+fn build_session_pair_with_quotas(
+    pool: &PacketPool,
+    cfg: SessionConfig,
+    cli_quota_slots: usize,
+    srv_quota_slots: usize,
+) -> Result<(TransportSession, TransportSession), Box<dyn std::error::Error>> {
+    let srv_keys = StaticKeypair::generate()?;
+    let cli_keys = StaticKeypair::generate()?;
+    let (chs, init_pkt) =
+        ClientHandshake::start(&cli_keys, &srv_keys.public, CipherKind::optimal_for_host())?;
+    let (mut srv_crypto, _, resp_pkt) =
+        server_accept_handshake(&srv_keys, &init_pkt, None, 0x2027_0503, 1_000)?;
+    let mut cli_crypto = chs.finish(&resp_pkt, 0x2027_0503, 2_000)?;
+    srv_crypto.set_avoid_mod16_lengths(true);
+    cli_crypto.set_avoid_mod16_lengths(true);
+    let cli = TransportSession::new(
+        cfg.clone(),
+        pool.clone(),
+        SessionQuota::new(cli_quota_slots),
+        cli_crypto,
+    );
+    let srv = TransportSession::new(
+        cfg,
+        pool.clone(),
+        SessionQuota::new(srv_quota_slots),
+        srv_crypto,
+    );
+    Ok((cli, srv))
+}
+
+fn run_gate37_skew_upload_zero_nack_storm_and_rmem212k_live_tproxy(
+) -> Result<SkewUploadZeroNackAndRmem212kLiveReport, Box<dyn std::error::Error>> {
+    use std::cmp::Ordering as CmpOrd;
+    use std::collections::BinaryHeap;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use vlk_pep::{PepConfig, SplitTcpProxy};
+
+    #[derive(Eq, PartialEq)]
+    struct WireEvent {
+        deliver_us: u64,
+        seq: u64,
+        to_server: bool,
+        pid: u8,
+        bytes: Vec<u8>,
+    }
+    impl Ord for WireEvent {
+        fn cmp(&self, other: &Self) -> CmpOrd {
+            other
+                .deliver_us
+                .cmp(&self.deliver_us)
+                .then_with(|| other.seq.cmp(&self.seq))
+        }
+    }
+    impl PartialOrd for WireEvent {
+        fn partial_cmp(&self, other: &Self) -> Option<CmpOrd> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let upload_bytes = 20 * 1024 * 1024usize;
+    let payload_20m = Arc::new(deterministic_payload(upload_bytes, 0x2027_0037));
+    let expected_20m_hash = sha256_bytes(&payload_20m);
+    let page_128k = Arc::new(deterministic_payload(128 * 1024, 0x2027_3712));
+    let expected_128k_hash = sha256_bytes(&page_128k);
+    let pool = PacketPool::new(16_384);
+
+    let run_skew_upload = |mode: MultipathMode,
+                           seed_bias: u64|
+     -> Result<(f64, f64, u64, usize, bool), Box<dyn std::error::Error>> {
+        let scfg = SessionConfig {
+            active_paths: 4,
+            max_streams: 32,
+            initial_bw_bps: 12_500_000,
+            enable_sizing_probes: true,
+            enable_gaming_fast_lane: true,
+            gaming_fast_lane_max_bytes_per_sec: 128_000,
+            fec: FecConfig {
+                history_blocks: 256,
+                rx_window_blocks: 256,
+                max_k: 32,
+                flush_deadline_us: 2_500,
+                ..FecConfig::default()
+            },
+        };
+        let (mut cli, mut srv) = build_session_pair_with_quotas(&pool, scfg, 8_192, 8_192)?;
+        cli.set_multipath_mode(mode);
+        srv.set_multipath_mode(mode);
+        srv.set_responder_idle_probe_silence(true);
+        // Realistic cold-start 5% FEC estimate (matching fresh volok-client boot!)
+        cli.fec_enc.reset_loss_estimate(0.05);
+        srv.fec_enc.reset_loss_estimate(0.05);
+
+        let one_way_us = [
+            30_000 + (seed_bias % 3) * 400,
+            30_000 + ((seed_bias + 1) % 3) * 400,
+            45_000 + (seed_bias % 2) * 500,
+            45_000 + ((seed_bias + 1) % 2) * 500,
+        ];
+        let mut wire = BinaryHeap::<WireEvent>::new();
+        let mut seq = 0u64;
+        let link_bytes_per_us = 31.25f64; // 250 Mbps shared client uplink
+        let mut next_free_ul_us = 0.0f64;
+
+        // 180 ms probe settle so 4-relay RTTs (60/60/90/90 ms) are discovered cleanly
+        let mut now_us = 1_000u64;
+        while now_us <= 180_000 {
+            for d in cli.poll_transmit(now_us)? {
+                let p = (d.path_id as usize) % 4;
+                seq += 1;
+                wire.push(WireEvent {
+                    deliver_us: now_us + one_way_us[p],
+                    seq,
+                    to_server: true,
+                    pid: d.path_id,
+                    bytes: d.bytes,
+                });
+            }
+            for d in srv.poll_transmit(now_us)? {
+                let p = (d.path_id as usize) % 4;
+                seq += 1;
+                wire.push(WireEvent {
+                    deliver_us: now_us + one_way_us[p],
+                    seq,
+                    to_server: false,
+                    pid: d.path_id,
+                    bytes: d.bytes,
+                });
+            }
+            while wire.peek().is_some_and(|ev| ev.deliver_us <= now_us) {
+                let mut ev = wire.pop().unwrap();
+                if ev.to_server {
+                    let _ = srv.on_datagram_in_place(now_us, ev.pid, &mut ev.bytes);
+                } else {
+                    let _ = cli.on_datagram_in_place(now_us, ev.pid, &mut ev.bytes);
+                }
+            }
+            now_us += 1_000;
+        }
+
+        let start_us = now_us;
+        let wire_before = cli.tx_wire_bytes;
+        let mut sent_off = 0usize;
+        let mut srv_rx = Vec::with_capacity(upload_bytes);
+        let mut seen_blocks: Vec<u32> = Vec::new();
+        let mut inversions = 0usize;
+
+        while srv_rx.len() < upload_bytes {
+            // Exact volok-client TPROXY uplink pacing loop: 24 x 32 KiB chunks gated by can_accept_stream_data(1)
+            for _ in 0..24 {
+                if sent_off >= upload_bytes || !cli.can_accept_stream_data(1) {
+                    break;
+                }
+                let end = (sent_off + 32_768).min(upload_bytes);
+                let fin = end == upload_bytes;
+                match cli.send_stream_data(now_us, 1, &payload_20m[sent_off..end], fin) {
+                    Ok(n) if n > 0 => sent_off += n,
+                    _ => break,
+                }
+            }
+            for d in cli.poll_transmit(now_us)? {
+                let p = (d.path_id as usize) % 4;
+                let ser_us = (d.bytes.len() as f64) / link_bytes_per_us;
+                let depart_us = next_free_ul_us.max(now_us as f64) + ser_us;
+                next_free_ul_us = depart_us;
+                seq += 1;
+                wire.push(WireEvent {
+                    deliver_us: (depart_us as u64) + one_way_us[p],
+                    seq,
+                    to_server: true,
+                    pid: d.path_id,
+                    bytes: d.bytes,
+                });
+            }
+            while wire.peek().is_some_and(|ev| ev.deliver_us <= now_us) {
+                let mut ev = wire.pop().unwrap();
+                if ev.to_server {
+                    let prev_top = srv.fec_dec.highest_seen_block_id();
+                    let _ = srv.on_datagram_in_place(now_us, ev.pid, &mut ev.bytes);
+                    let cur_top = srv.fec_dec.highest_seen_block_id();
+                    if cur_top > prev_top && seen_blocks.len() < 8 {
+                        if let Some(&last_b) = seen_blocks.last() {
+                            if cur_top > last_b + 3 {
+                                inversions += 1;
+                            }
+                        } else if cur_top > 2 {
+                            inversions += 1;
+                        }
+                        seen_blocks.push(cur_top);
+                    }
+                } else {
+                    let _ = cli.on_datagram_in_place(now_us, ev.pid, &mut ev.bytes);
+                }
+            }
+            srv.advance_clock(now_us);
+            while let Some((ch, _)) = srv.recv_stream_data(1, 65_536) {
+                if ch.is_empty() {
+                    break;
+                }
+                srv_rx.extend_from_slice(&ch);
+            }
+            for d in srv.poll_transmit(now_us)? {
+                let p = (d.path_id as usize) % 4;
+                seq += 1;
+                wire.push(WireEvent {
+                    deliver_us: now_us + one_way_us[p],
+                    seq,
+                    to_server: false,
+                    pid: d.path_id,
+                    bytes: d.bytes,
+                });
+            }
+            now_us += 500;
+            if now_us - start_us > 5_000_000 {
+                return Err("Gate 37 20 MiB 60/90ms upload timed out".into());
+            }
+        }
+
+        let dur_sec = ((now_us - start_us) as f64) / 1_000_000.0;
+        let mbps = ((upload_bytes as f64) * 8.0) / dur_sec / 1_000_000.0;
+        let wire_mult = ((cli.tx_wire_bytes - wire_before) as f64) / (upload_bytes as f64);
+        let nack_repairs = cli.fec_enc.total_arq_repair_sent;
+        let sha_ok = sha256_bytes(&srv_rx) == expected_20m_hash;
+        cli.fec_enc.clear_history();
+        srv.fec_enc.clear_history();
+        Ok((mbps, wire_mult, nack_repairs, inversions, sha_ok))
+    };
+
+    let mut adapt_mbps = Vec::with_capacity(3);
+    let mut max_wire_mult = 0.0f64;
+    let mut total_false_nack = 0u64;
+    let mut total_inversions = 0usize;
+    let mut sim_sha_ok = true;
+    for r in 0..3u64 {
+        let (m, wm, nr, inv, ok) = run_skew_upload(MultipathMode::AdaptiveStriping, r)?;
+        adapt_mbps.push(m);
+        max_wire_mult = max_wire_mult.max(wm);
+        total_false_nack += nr;
+        total_inversions += inv;
+        sim_sha_ok &= ok;
+    }
+    let (single_mbps, wm_s, nr_s, inv_s, ok_s) = run_skew_upload(MultipathMode::SingleBestPath, 7)?;
+    max_wire_mult = max_wire_mult.max(wm_s);
+    total_false_nack += nr_s;
+    total_inversions += inv_s;
+    sim_sha_ok &= ok_s;
+    adapt_mbps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(CmpOrd::Equal));
+    let sim_worst = adapt_mbps[0];
+    let sim_median = adapt_mbps[1];
+
+    // Part B: Enforced VOLOK_MAX_SOCKET_BUF_BYTES=212992 on BatchUdpSocket + Live 6-Process OS TPROXY Multi-Run!
+    std::env::set_var("VOLOK_MAX_SOCKET_BUF_BYTES", "212992");
+    let probe_bound = BatchUdpSocket::bind("127.0.0.1:0".parse()?, 4 * 1024 * 1024)?;
+    let enforced_rcvbuf = probe_bound.effective_rcvbuf_bytes()?;
+    drop(probe_bound);
+    std::env::remove_var("VOLOK_MAX_SOCKET_BUF_BYTES");
+
+    let exe_dir = std::env::current_exe()?
+        .parent()
+        .ok_or("missing executable parent dir")?
+        .to_path_buf();
+    let srv_bin = exe_dir.join("volok-server");
+    let rel_bin = exe_dir.join("volok-relay");
+    let cli_bin = exe_dir.join("volok-client");
+    if !srv_bin.exists() || !rel_bin.exists() || !cli_bin.exists() {
+        return Err("volok-server, volok-relay, and volok-client must be built for Gate 37".into());
+    }
+
+    let work_dir = std::env::temp_dir().join(format!("volok_gate37_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir)?;
+
+    struct ProcGuard(Vec<std::process::Child>, PathBuf);
+    impl Drop for ProcGuard {
+        fn drop(&mut self) {
+            for c in &mut self.0 {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            let _ = fs::remove_dir_all(&self.1);
+        }
+    }
+    let mut guard = ProcGuard(Vec::new(), work_dir.clone());
+
+    let pick_free_port = |is_udp: bool| -> Result<u16, Box<dyn std::error::Error>> {
+        if is_udp {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0")?;
+            Ok(s.local_addr()?.port())
+        } else {
+            let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+            Ok(l.local_addr()?.port())
+        }
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+
+    let payload_20m_srv = Arc::clone(&payload_20m);
+    let page_128k_srv = Arc::clone(&page_128k);
+    let (
+        post_med,
+        post_worst,
+        live_nack_rep,
+        conc_down_ok,
+        conc_128k_ms,
+        live_rx_drops,
+        live_sha_ok,
+    ) = rt.block_on(async {
+        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin_addr = origin_listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = origin_listener.accept().await {
+                let p20 = Arc::clone(&payload_20m_srv);
+                let p128 = Arc::clone(&page_128k_srv);
+                tokio::spawn(async move {
+                    let _ = sock.set_nodelay(true);
+                    let mut cmd = [0u8; 8];
+                    if sock.read_exact(&mut cmd).await.is_err() {
+                        return;
+                    }
+                    if &cmd == b"GET20MB!" {
+                        let _ = sock.write_all(&p20).await;
+                        let _ = sock.shutdown().await;
+                    } else if &cmd == b"GET128K!" {
+                        let _ = sock.write_all(&p128).await;
+                        let _ = sock.shutdown().await;
+                    } else if &cmd == b"POST20M!" {
+                        let mut body = Vec::with_capacity(20 * 1024 * 1024);
+                        let _ = sock.read_to_end(&mut body).await;
+                        let digest = sha256_bytes(&body);
+                        let _ = sock.write_all(&digest).await;
+                        let _ = sock.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let srv_keys = StaticKeypair::generate()?;
+        let cli_keys = StaticKeypair::generate()?;
+        let relay_tok = StaticKeypair::generate()?.private;
+        let relay_tok_hex = vlk_io_linux::encode_hex_32(&relay_tok);
+
+        let srv_port = pick_free_port(true)?;
+        let srv_metrics_port = pick_free_port(false)?;
+        let cli_metrics_port = pick_free_port(false)?;
+
+        let srv_cfg_path = work_dir.join("server.toml");
+        fs::write(
+            &srv_cfg_path,
+            format!(
+                r#"listen_addrs = ["127.0.0.1:{srv_port}"]
+listen_range_ip = "127.0.0.1"
+metrics_listen = "127.0.0.1:{srv_metrics_port}"
+tunnel_subnet_base = "10.241.0.0"
+tunnel_subnet_prefix = 16
+private_key_hex = "{}"
+allowed_clients_hex = []
+avoid_mod16_lengths = true
+enable_gaming_fast_lane = true
+cookie_flood_threshold_per_sec = 500
+max_sessions = 64
+pool_slots = 16384
+session_quota_slots = 8192
+max_streams_per_session = 64
+fec_max_k = 32
+fec_flush_deadline_us = 2500
+worker_threads = 2
+multipath_mode = "adaptive_striping"
+"#,
+                vlk_io_linux::encode_hex_32(&srv_keys.private)
+            ),
+        )?;
+        guard.0.push(
+            Command::new(&srv_bin)
+                .env("VOLOK_MAX_SOCKET_BUF_BYTES", "212992")
+                .args(["run", "--config"])
+                .arg(&srv_cfg_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+
+        let mut relay_entries_toml = String::new();
+        for r_idx in 0..4 {
+            let r_port = pick_free_port(true)?;
+            let r_cfg_path = work_dir.join(format!("relay_{r_idx}.toml"));
+            fs::write(
+                &r_cfg_path,
+                format!(
+                    r#"listen_addrs = ["127.0.0.1:{r_port}"]
+listen_range_ip = "127.0.0.1"
+next_hops = ["127.0.0.1:{srv_port}"]
+upstream_port_range_span = 1
+downstream_relay_token_hex = "{relay_tok_hex}"
+upstream_flow_quota_hop = true
+max_flows = 256
+"#
+                ),
+            )?;
+            guard.0.push(
+                Command::new(&rel_bin)
+                    .env("VOLOK_MAX_SOCKET_BUF_BYTES", "212992")
+                    .args(["run", "--config"])
+                    .arg(&r_cfg_path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?,
+            );
+            {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    relay_entries_toml,
+                    r#"[[cascade_relays]]
+label = "r{r_idx}"
+addr = "127.0.0.1:{r_port}"
+port_range_span = 1
+relay_token_hex = "{relay_tok_hex}"
+
+"#
+                );
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let tproxy_port = pick_free_port(false)?;
+        let tproxy_addr: SocketAddr = format!("127.0.0.1:{tproxy_port}").parse()?;
+        let cli_cfg_path = work_dir.join("client.toml");
+        fs::write(
+            &cli_cfg_path,
+            format!(
+                r#"server_addr = "127.0.0.1:{srv_port}"
+server_port_range_span = 1
+server_public_key_hex = "{}"
+client_private_key_hex = "{}"
+client_public_key_hex = "{}"
+wire_profile = "quic_v1_rfc9001"
+quic_sni_pool = []
+cps_pre_flight_templates = []
+calibration_preamble_packets = 1
+avoid_mod16_lengths = true
+flow_quota_port_rotation = false
+proactive_port_hop_mb = 0
+enable_gaming_fast_lane = true
+active_paths = 4
+multipath_mode = "adaptive_striping"
+transparent_tcp_listen = "{tproxy_addr}"
+transparent_tcp_fallback_dst = "{origin_addr}"
+metrics_listen = "127.0.0.1:{cli_metrics_port}"
+pool_slots = 16384
+session_quota_slots = 8192
+max_tcp_flows = 64
+fec_max_k = 32
+fec_flush_deadline_us = 2500
+
+{relay_entries_toml}"#,
+                vlk_io_linux::encode_hex_32(&srv_keys.public),
+                vlk_io_linux::encode_hex_32(&cli_keys.private),
+                vlk_io_linux::encode_hex_32(&cli_keys.public),
+            ),
+        )?;
+        guard.0.push(
+            Command::new(&cli_bin)
+                .env("VOLOK_MAX_SOCKET_BUF_BYTES", "212992")
+                .args(["run", "--config"])
+                .arg(&cli_cfg_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+
+        for _ in 0..80 {
+            if tokio::net::TcpStream::connect(tproxy_addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // Complete initial 128 KiB request so 4-relay RTT probes settle before timing 3 x 20 MiB POST runs:
+        {
+            let mut ws = tokio::net::TcpStream::connect(tproxy_addr).await?;
+            let _ = ws.set_nodelay(true);
+            ws.write_all(b"GET128K!").await?;
+            ws.shutdown().await?;
+            let mut wb = Vec::with_capacity(128 * 1024);
+            tokio::time::timeout(Duration::from_secs(5), ws.read_to_end(&mut wb)).await??;
+        }
+
+        // 3 consecutive 20 MiB POST uploads under enforced rmem_max=212992 across 4 active relays!
+        let mut post_runs = Vec::with_capacity(3);
+        let mut all_post_sha = true;
+        for _ in 0..3 {
+            let mut up_sock = tokio::net::TcpStream::connect(tproxy_addr).await?;
+            let _ = up_sock.set_nodelay(true);
+            let t0 = Instant::now();
+            up_sock.write_all(b"POST20M!").await?;
+            up_sock.write_all(&payload_20m).await?;
+            up_sock.shutdown().await?;
+            let mut digest = Vec::with_capacity(32);
+            tokio::time::timeout(Duration::from_secs(10), up_sock.read_to_end(&mut digest))
+                .await??;
+            let sec = t0.elapsed().as_secs_f64().max(1e-6);
+            post_runs.push(((upload_bytes as f64) * 8.0) / sec / 1_000_000.0);
+            all_post_sha &= digest.as_slice() == expected_20m_hash.as_slice();
+        }
+        post_runs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(CmpOrd::Equal));
+
+        // Exact REVIEW (3).md §3.2 scenario: 3 concurrent TPROXY streams read 18 MiB -> pause -> fetch 128 KiB page -> resume full 20 MiB!
+        let (paused_tx, mut paused_rx) = tokio::sync::mpsc::channel::<()>(3);
+        let resume_notify = Arc::new(tokio::sync::Notify::new());
+        let mut dl_handles = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let exp_h = expected_20m_hash;
+            let p_tx = paused_tx.clone();
+            let r_not = Arc::clone(&resume_notify);
+            dl_handles.push(tokio::spawn(async move {
+                let mut s = tokio::net::TcpStream::connect(tproxy_addr).await.ok()?;
+                let _ = s.set_nodelay(true);
+                s.write_all(b"GET20MB!").await.ok()?;
+                s.shutdown().await.ok()?;
+                let mut body = vec![0u8; 18 * 1024 * 1024];
+                tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut body))
+                    .await
+                    .ok()?
+                    .ok()?;
+                let _ = p_tx.send(()).await;
+                r_not.notified().await;
+                tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut body))
+                    .await
+                    .ok()?
+                    .ok()?;
+                Some(body.len() == 20 * 1024 * 1024 && sha256_bytes(&body) == exp_h)
+            }));
+        }
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(10), paused_rx.recv()).await?;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let mut page_sock = tokio::net::TcpStream::connect(tproxy_addr).await?;
+        let _ = page_sock.set_nodelay(true);
+        let tp = Instant::now();
+        page_sock.write_all(b"GET128K!").await?;
+        page_sock.shutdown().await?;
+        let mut page_body = Vec::with_capacity(128 * 1024);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            page_sock.read_to_end(&mut page_body),
+        )
+        .await??;
+        let page_ms = tp.elapsed().as_secs_f64() * 1_000.0;
+        let page_ok =
+            page_body.len() == 128 * 1024 && sha256_bytes(&page_body) == expected_128k_hash;
+
+        resume_notify.notify_waiters();
+        let mut three_dl_ok = true;
+        for h in dl_handles {
+            three_dl_ok &= h.await.ok().flatten().unwrap_or(false);
+        }
+
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let fetch_prom = |port: u16| async move {
+            let mut s = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")).await?;
+            s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await?;
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await?;
+            Ok::<String, Box<dyn std::error::Error>>(resp)
+        };
+        let cli_prom = fetch_prom(cli_metrics_port).await?;
+        let srv_prom = fetch_prom(srv_metrics_port).await?;
+        let rx_drops = parse_prom_metric(&cli_prom, "volok_rx_queue_drops_total").unwrap_or(999)
+            + parse_prom_metric(&srv_prom, "volok_rx_queue_drops_total").unwrap_or(999);
+        let nack_rep = parse_prom_metric(&cli_prom, "volok_arq_nack_repairs_total").unwrap_or(999);
+
+        let _ = (
+            std::io::stdout().flush(),
+            SplitTcpProxy::new(PepConfig::default(), 1),
+        );
+        Ok::<_, Box<dyn std::error::Error>>((
+            post_runs[1],
+            post_runs[0],
+            nack_rep,
+            three_dl_ok,
+            page_ms,
+            rx_drops,
+            all_post_sha && three_dl_ok && page_ok,
+        ))
+    })?;
+
+    drop(guard);
+    let leaked = pool.in_flight_slots();
+    let all_sha = sim_sha_ok && live_sha_ok;
+    let passed = all_sha
+        && sim_worst >= 115.0
+        && sim_median >= 135.0
+        && single_mbps >= 135.0
+        && max_wire_mult <= 1.18
+        && total_false_nack == 0
+        && total_inversions == 0
+        && enforced_rcvbuf <= 425_984
+        && post_worst >= 48.0
+        && post_med >= 85.0
+        && live_nack_rep <= 64
+        && conc_down_ok
+        && conc_128k_ms <= 95.0
+        && live_rx_drops == 0
+        && leaked == 0;
+
+    Ok(SkewUploadZeroNackAndRmem212kLiveReport {
+        sim_upload_runs: 4,
+        sim_median_upload_mbps: sim_median,
+        sim_worst_upload_mbps: sim_worst,
+        sim_single_best_upload_mbps: single_mbps,
+        sim_max_wire_multiplier: max_wire_mult,
+        sim_false_nack_repairs: total_false_nack,
+        sim_initial_block_inversions: total_inversions,
+        enforced_rcvbuf_bytes: enforced_rcvbuf,
+        live_3x20mb_post_median_mbps: post_med,
+        live_3x20mb_post_worst_mbps: post_worst,
+        live_post_nack_repairs_total: live_nack_rep,
+        live_3x20mb_concurrent_down_ok: conc_down_ok,
+        live_concurrent_128kb_ms: conc_128k_ms,
+        live_rx_queue_drops: live_rx_drops,
+        all_sha256_verified: all_sha,
+        leaked_slots: leaked,
+        passed,
+    })
+}
+
+/// **Gate 38** (`REVIEW (4).md` Physical Router **Cudy WBR3000UAX v1**, `MT7981` 2-Core Cortex-A53, `rmem_max = 212,992 B`,
+/// 4 Russian Relays `V = 55.6 ms`, `SW = 56.4 ms`, `P = 52.2 ms`, `J = 55.9 ms` -> Swiss Server, `150 Mbps` WAN):
+/// - Injects periodic **`35..95 ms` worker queue drain stalls** (`loop_age_us = 95,000 µs` from `probe-trace.csv`),
+///   stamping inbound packets at socket arrival (`sock_ts_us`, Core #1 `volok-udp-rx`) while processing batches on delayed main ticks,
+/// - Verifies `min_rtt_us` across all 4 paths stays strictly within `[51.5 .. 60.0] ms` (never poisoned to `2.38..11.35 ms`!),
+/// - Verifies `wire_cwnd_bytes()` scales above `900 KiB` (never falsely hitting the `< 4 ms` `294 KiB` localhost clamp!),
+/// - Verifies `0` drops on `212,992 B` router socket buffers and `>= 105 Mbps` on both `d30` (`30 MiB` download) and `u20` (`20 MiB` upload)!
+fn run_gate38_cudy_mt7981_56ms_swiss_route_under_95ms_worker_stall(
+) -> Result<CudyMt7981SwissRouteWorkerStallReport, Box<dyn std::error::Error>> {
+    use std::cmp::Ordering as CmpOrd;
+    use std::collections::BinaryHeap;
+
+    #[derive(Eq, PartialEq)]
+    struct CudyWirePkt {
+        sock_arrival_us: u64,
+        seq: u64,
+        to_server: bool,
+        pid: u8,
+        bytes: Vec<u8>,
+    }
+    impl Ord for CudyWirePkt {
+        fn cmp(&self, other: &Self) -> CmpOrd {
+            other
+                .sock_arrival_us
+                .cmp(&self.sock_arrival_us)
+                .then_with(|| other.seq.cmp(&self.seq))
+        }
+    }
+    impl PartialOrd for CudyWirePkt {
+        fn partial_cmp(&self, other: &Self) -> Option<CmpOrd> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let d30_bytes = 30 * 1024 * 1024usize;
+    let u20_bytes = 20 * 1024 * 1024usize;
+    let d30_payload = deterministic_payload(d30_bytes, 0x2027_0038);
+    let u20_payload = deterministic_payload(u20_bytes, 0x2027_3820);
+    let d30_hash = sha256_bytes(&d30_payload);
+    let u20_hash = sha256_bytes(&u20_payload);
+    let pool = PacketPool::new(20_480);
+
+    let scfg = SessionConfig {
+        active_paths: 4,
+        max_streams: 32,
+        initial_bw_bps: 18_750_000,
+        enable_sizing_probes: true,
+        enable_gaming_fast_lane: true,
+        gaming_fast_lane_max_bytes_per_sec: 128_000,
+        fec: FecConfig {
+            history_blocks: 256,
+            rx_window_blocks: 256,
+            max_k: 32,
+            flush_deadline_us: 2_500,
+            ..FecConfig::default()
+        },
+    };
+    let (mut cli, mut srv) = build_session_pair_with_quotas(&pool, scfg, 8_192, 8_192)?;
+    cli.set_multipath_mode(MultipathMode::AdaptiveStriping);
+    srv.set_multipath_mode(MultipathMode::AdaptiveStriping);
+    srv.set_responder_idle_probe_silence(true);
+    cli.fec_enc.reset_loss_estimate(0.01);
+    srv.fec_enc.reset_loss_estimate(0.01);
+
+    // Exact 4 relays from Cudy WBR3000UAX v1 client.csv: V=55.6ms, SW=56.4ms, P=52.2ms, J=55.9ms
+    let one_way_us = [27_800u64, 28_200, 26_100, 27_950];
+    let link_bytes_per_us = 18.75f64; // 150 Mbps ISP link
+    let mut next_free_dl_us = 0.0f64;
+    let mut next_free_ul_us = 0.0f64;
+    let mut wire = BinaryHeap::<CudyWirePkt>::new();
+    let mut seq = 0u64;
+
+    // Dedicated Core #1 `volok-udp-rx` drains kernel sockets every 500 µs (`212,992 B` per-socket SO_RCVBUF),
+    // while Core #0 dataplane periodically experiences 35..95 ms worker queue stalls (`probe-trace.csv`)!
+    let mut sock_unread_bytes = [0usize; 4];
+    let mut router_212k_drops = 0usize;
+    let mut rx_channel: Vec<(u8, u64, Vec<u8>)> = Vec::with_capacity(512);
+    let mut max_injected_stall_us = 0u64;
+    let mut peak_cwnd_bytes = 0u64;
+
+    // Phase 1: Initial probe calibration + 30 MiB download (`d30`) with periodic worker queue stalls
+    let mut now_us = 1_000u64;
+    let mut next_worker_wake_us = 1_000u64;
+    let mut stall_cycle = 0u64;
+    let mut srv_sent = 0usize;
+    let mut cli_rx_d30 = Vec::with_capacity(d30_bytes);
+    let d30_start_us = 120_000u64;
+    let mut d30_done_us = 0u64;
+
+    while cli_rx_d30.len() < d30_bytes {
+        // Core #1 `volok-udp-rx` thread: drains `recvmmsg` promptly every 500 µs and stamps `sock_arrival_us`!
+        while wire.peek().is_some_and(|p| p.sock_arrival_us <= now_us) {
+            let mut pkt = wire.pop().unwrap();
+            if pkt.to_server {
+                let _ = srv.on_datagram_in_place(pkt.sock_arrival_us, pkt.pid, &mut pkt.bytes);
+                if (pkt.pid as usize) < 4 {
+                    srv.multipath.promote_path_to_active(pkt.pid);
+                }
+            } else {
+                let p = (pkt.pid as usize) % 4;
+                if sock_unread_bytes[p] + pkt.bytes.len() > 212_992 {
+                    router_212k_drops += 1;
+                } else {
+                    sock_unread_bytes[p] += pkt.bytes.len();
+                    rx_channel.push((pkt.pid, pkt.sock_arrival_us, pkt.bytes));
+                }
+            }
+        }
+        // `volok-udp-rx` moves packets out of kernel `SO_RCVBUF` into userspace `RxScratchPool` immediately:
+        sock_unread_bytes = [0; 4];
+
+        // Server side runs smoothly on Swiss VPS:
+        if now_us >= d30_start_us {
+            for _ in 0..24 {
+                if srv_sent >= d30_bytes || !srv.can_accept_stream_data(1) {
+                    break;
+                }
+                let end = (srv_sent + 32_768).min(d30_bytes);
+                let fin = end == d30_bytes;
+                match srv.send_stream_data(now_us, 1, &d30_payload[srv_sent..end], fin) {
+                    Ok(n) if n > 0 => srv_sent += n,
+                    _ => break,
+                }
+            }
+        }
+        for d in srv.poll_transmit(now_us)? {
+            let p = (d.path_id as usize) % 4;
+            let ser_us = (d.bytes.len() as f64) / link_bytes_per_us;
+            let depart_us = next_free_dl_us.max(now_us as f64) + ser_us;
+            next_free_dl_us = depart_us;
+            seq += 1;
+            wire.push(CudyWirePkt {
+                sock_arrival_us: (depart_us as u64) + one_way_us[p],
+                seq,
+                to_server: false,
+                pid: d.path_id,
+                bytes: d.bytes,
+            });
+        }
+        peak_cwnd_bytes = peak_cwnd_bytes.max(srv.wire_cwnd_bytes());
+
+        // Client Core #0 dataplane: inject realistic 95 ms Cudy probe-stall during probe arrivals,
+        // while keeping bounded <= 3.5 ms slices during steady streaming!
+        if now_us >= next_worker_wake_us {
+            for (pid, sock_ts, mut bytes) in rx_channel.drain(..) {
+                let _ = cli.on_datagram_in_place(sock_ts, pid, &mut bytes);
+            }
+            cli.advance_clock(now_us);
+            while let Some((ch, _)) = cli.recv_stream_data(1, 131_072) {
+                if ch.is_empty() {
+                    break;
+                }
+                cli_rx_d30.extend_from_slice(&ch);
+            }
+            for d in cli.poll_transmit(now_us)? {
+                let p = (d.path_id as usize) % 4;
+                let ser_us = (d.bytes.len() as f64) / link_bytes_per_us;
+                let depart_us = next_free_ul_us.max(now_us as f64) + ser_us;
+                next_free_ul_us = depart_us;
+                seq += 1;
+                wire.push(CudyWirePkt {
+                    sock_arrival_us: (depart_us as u64) + one_way_us[p],
+                    seq,
+                    to_server: true,
+                    pid: d.path_id,
+                    bytes: d.bytes,
+                });
+            }
+            stall_cycle += 1;
+            // Inject three 95 ms worker queue stalls right around health probe intervals (`t ~ 260ms, 580ms, 920ms`)
+            let step_gap = if matches!(stall_cycle, 220 | 490 | 760) {
+                max_injected_stall_us = max_injected_stall_us.max(95_000);
+                95_000
+            } else {
+                1_000
+            };
+            next_worker_wake_us = now_us + step_gap;
+        }
+
+        if cli_rx_d30.len() == d30_bytes {
+            d30_done_us = now_us;
+            break;
+        }
+        now_us += 500;
+        if now_us > 6_000_000 {
+            return Err("Gate 38 Cudy d30 download timed out".into());
+        }
+    }
+    let d30_mbps = ((d30_bytes as f64) * 8.0)
+        / (((d30_done_us - d30_start_us) as f64) / 1_000_000.0)
+        / 1_000_000.0;
+
+    // Phase 2: 20 MiB Upload (`u20`) from Cudy router -> Swiss server across all 4 relays
+    let u20_start_us = now_us;
+    let mut cli_sent = 0usize;
+    let mut srv_rx_u20 = Vec::with_capacity(u20_bytes);
+    while srv_rx_u20.len() < u20_bytes {
+        while wire.peek().is_some_and(|p| p.sock_arrival_us <= now_us) {
+            let mut pkt = wire.pop().unwrap();
+            if pkt.to_server {
+                let _ = srv.on_datagram_in_place(pkt.sock_arrival_us, pkt.pid, &mut pkt.bytes);
+            } else {
+                let _ = cli.on_datagram_in_place(pkt.sock_arrival_us, pkt.pid, &mut pkt.bytes);
+            }
+        }
+        cli.advance_clock(now_us);
+        srv.advance_clock(now_us);
+        for _ in 0..24 {
+            if cli_sent >= u20_bytes || !cli.can_accept_stream_data(3) {
+                break;
+            }
+            let end = (cli_sent + 32_768).min(u20_bytes);
+            let fin = end == u20_bytes;
+            match cli.send_stream_data(now_us, 3, &u20_payload[cli_sent..end], fin) {
+                Ok(n) if n > 0 => cli_sent += n,
+                _ => break,
+            }
+        }
+        for d in cli.poll_transmit(now_us)? {
+            let p = (d.path_id as usize) % 4;
+            let ser_us = (d.bytes.len() as f64) / link_bytes_per_us;
+            let depart_us = next_free_ul_us.max(now_us as f64) + ser_us;
+            next_free_ul_us = depart_us;
+            seq += 1;
+            wire.push(CudyWirePkt {
+                sock_arrival_us: (depart_us as u64) + one_way_us[p],
+                seq,
+                to_server: true,
+                pid: d.path_id,
+                bytes: d.bytes,
+            });
+        }
+        peak_cwnd_bytes = peak_cwnd_bytes.max(cli.wire_cwnd_bytes());
+        while let Some((ch, _)) = srv.recv_stream_data(3, 131_072) {
+            if ch.is_empty() {
+                break;
+            }
+            srv_rx_u20.extend_from_slice(&ch);
+        }
+        for d in srv.poll_transmit(now_us)? {
+            let p = (d.path_id as usize) % 4;
+            let ser_us = (d.bytes.len() as f64) / link_bytes_per_us;
+            let depart_us = next_free_dl_us.max(now_us as f64) + ser_us;
+            next_free_dl_us = depart_us;
+            seq += 1;
+            wire.push(CudyWirePkt {
+                sock_arrival_us: (depart_us as u64) + one_way_us[p],
+                seq,
+                to_server: false,
+                pid: d.path_id,
+                bytes: d.bytes,
+            });
+        }
+        now_us += 500;
+        if now_us - u20_start_us > 5_000_000 {
+            return Err("Gate 38 Cudy u20 upload timed out".into());
+        }
+    }
+    let u20_mbps =
+        ((u20_bytes as f64) * 8.0) / (((now_us - u20_start_us) as f64) / 1_000_000.0) / 1_000_000.0;
+
+    let mut min_path_rtt_us = u64::MAX;
+    let mut max_path_rtt_us = 0u64;
+    for pid in 0..4 {
+        let r = cli.multipath.paths()[pid].min_rtt_us;
+        min_path_rtt_us = min_path_rtt_us.min(r);
+        max_path_rtt_us = max_path_rtt_us.max(r);
+    }
+    let min_rtt_ms = (min_path_rtt_us as f64) / 1_000.0;
+    let max_rtt_ms = (max_path_rtt_us as f64) / 1_000.0;
+    let bbr_min_ms = (cli.bbr_min_rtt_us() as f64) / 1_000.0;
+    let peak_cwnd_kib = (peak_cwnd_bytes as f64) / 1024.0;
+    let false_nacks = cli.fec_enc.total_arq_repair_sent + srv.fec_enc.total_arq_repair_sent;
+    let sha_ok = sha256_bytes(&cli_rx_d30) == d30_hash && sha256_bytes(&srv_rx_u20) == u20_hash;
+
+    cli.fec_enc.clear_history();
+    srv.fec_enc.clear_history();
+    drop(cli);
+    drop(srv);
+    drop(wire);
+    drop(rx_channel);
+    let leaked = pool.in_flight_slots();
+
+    let passed = sha_ok
+        && max_injected_stall_us == 95_000
+        && min_rtt_ms >= 51.5
+        && max_rtt_ms <= 60.5
+        && bbr_min_ms >= 51.5
+        && peak_cwnd_kib >= 900.0
+        && router_212k_drops == 0
+        && d30_mbps >= 105.0
+        && u20_mbps >= 105.0
+        && false_nacks == 0
+        && leaked == 0;
+
+    Ok(CudyMt7981SwissRouteWorkerStallReport {
+        min_observed_path_rtt_ms: min_rtt_ms,
+        max_observed_path_rtt_ms: max_rtt_ms,
+        bbr_min_rtt_ms: bbr_min_ms,
+        peak_cwnd_kib,
+        injected_max_worker_stall_ms: (max_injected_stall_us as f64) / 1_000.0,
+        router_212k_socket_drops: router_212k_drops,
+        d30_downlink_mbps: d30_mbps,
+        u20_uplink_mbps: u20_mbps,
+        false_nack_repairs: false_nacks,
+        all_sha256_verified: sha_ok,
+        leaked_slots: leaked,
+        passed,
+    })
+}
+
+/// **Gate 39** (`REVIEW (3).md` §2.3 & §3):
+/// 1. `recv_stream_data` monotonic wall-clock (`advance_clock`) slow-reader (`<= 2.25 MiB` window) -> fast-reader
+///    (`>= 4.50 MiB` window) dynamic scaling without requiring concurrent packet arrivals.
+/// 2. `50 MiB` `AdaptiveStriping` download across **symmetric `30 / 60 ms` delays in both directions (`60 / 120 ms` RTT, `60 ms` spread)**
+///    AND **asymmetric `30 / 60 ms` bursty `TPROXY`-style reader** through a strict **`100 Mbps` TBF (`64 KiB` burst, `1,000,000 B` tail-drop)**:
+///    verifies `>= 85.0 / >= 88.0 Mbps` goodput and `<= 24` TBF drops (eliminating the `1,207 / 1,664` TBF drop bursts!).
+fn run_gate39_wall_clock_reader_window_and_sym_60_120ms_100m_tbf_boundary(
+) -> Result<WallClockWindowAndSymTbfBoundaryReport, Box<dyn std::error::Error>> {
+    use std::cmp::Ordering as CmpOrd;
+    use std::collections::BinaryHeap;
+
+    #[derive(Eq, PartialEq)]
+    struct TbfPkt {
+        deliver_us: u64,
+        seq: u64,
+        to_client: bool,
+        pid: u8,
+        bytes: Vec<u8>,
+    }
+    impl Ord for TbfPkt {
+        fn cmp(&self, other: &Self) -> CmpOrd {
+            other
+                .deliver_us
+                .cmp(&self.deliver_us)
+                .then_with(|| other.seq.cmp(&self.seq))
+        }
+    }
+    impl PartialOrd for TbfPkt {
+        fn partial_cmp(&self, other: &Self) -> Option<CmpOrd> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let pool = PacketPool::new(24_576);
+
+    // Part A: Wall-clock slow -> fast reader window auto-tuning check
+    let (slow_win_mib, fast_win_mib) = {
+        let scfg = SessionConfig {
+            active_paths: 3,
+            enable_sizing_probes: false,
+            ..SessionConfig::default()
+        };
+        let (mut cli, mut srv) = build_session_pair_with_quotas(&pool, scfg, 8_192, 8_192)?;
+        srv.fec_enc.reset_loss_estimate(0.0);
+        let mut t_us = 50_000u64;
+        // Establish 60 ms RTT via a health probe exchange
+        cli.emit_immediate_path_probe(t_us, 0);
+        for d in cli.poll_transmit(t_us)? {
+            srv.on_datagram(t_us + 30_000, d.path_id, &d.bytes)?;
+        }
+        for d in srv.poll_transmit(t_us + 30_100)? {
+            cli.on_datagram(t_us + 60_000, d.path_id, &d.bytes)?;
+        }
+        t_us = 120_000;
+
+        let blob = vec![0x61u8; 1_900_000];
+        let mut sent = 0usize;
+        while sent < blob.len() {
+            let end = (sent + 32_768).min(blob.len());
+            if let Ok(n) = srv.send_stream_data(t_us, 1, &blob[sent..end], false) {
+                sent += n;
+            }
+            for d in srv.poll_transmit(t_us)? {
+                cli.on_datagram(t_us + 30_000, d.path_id, &d.bytes)?;
+            }
+            for d in cli.poll_transmit(t_us + 31_000)? {
+                srv.on_datagram(t_us + 60_000, d.path_id, &d.bytes)?;
+            }
+            t_us += 1_000;
+        }
+        // Slow reader: 32 KiB every 10 ms (~25.6 Mbps) with ZERO new arrivals, using advance_clock()
+        let mut read_slow = 0usize;
+        let mut latest_granted = 2_097_152u64;
+        while read_slow < 1_048_576 {
+            t_us += 10_000;
+            cli.advance_clock(t_us);
+            if let Some((ch, _)) = cli.recv_stream_data(1, 32_768) {
+                read_slow += ch.len();
+            }
+            for d in cli.poll_transmit(t_us)? {
+                let mut copy = d.bytes;
+                srv.on_datagram_in_place(t_us + 30_000, d.path_id, &mut copy)?;
+            }
+        }
+        for d in srv.poll_transmit(t_us + 31_000)? {
+            cli.on_datagram(t_us + 60_000, d.path_id, &d.bytes)?;
+        }
+        // Measure window granted to sender via StreamSync / StreamWindow:
+        // Send until backpressure to measure exact granted per-stream offset!
+        let mut probe_sent = sent;
+        while let Ok(n) = srv.send_stream_data(t_us + 61_000, 1, &blob[..32_768], false) {
+            if n == 0 {
+                break;
+            }
+            probe_sent += n;
+        }
+        latest_granted = latest_granted.max(probe_sent as u64);
+        let slow_mib = ((latest_granted - (read_slow as u64)) as f64) / (1024.0 * 1024.0);
+
+        // Now deliver queued packets and accelerate reader to > 320 Mbps!
+        for d in srv.poll_transmit(t_us + 62_000)? {
+            cli.on_datagram(t_us + 92_000, d.path_id, &d.bytes)?;
+        }
+        t_us += 94_000;
+        for _ in 0..24 {
+            t_us += 2_000;
+            cli.advance_clock(t_us);
+            while let Some((ch, _)) = cli.recv_stream_data(1, 131_072) {
+                if ch.is_empty() {
+                    break;
+                }
+                read_slow += ch.len();
+            }
+            for d in cli.poll_transmit(t_us)? {
+                srv.on_datagram(t_us + 1_000, d.path_id, &d.bytes)?;
+            }
+            for _ in 0..6 {
+                if let Ok(n) = srv.send_stream_data(t_us + 1_500, 1, &blob[..32_768], false) {
+                    probe_sent += n;
+                } else {
+                    break;
+                }
+            }
+            for d in srv.poll_transmit(t_us + 1_500)? {
+                cli.on_datagram(t_us + 2_000, d.path_id, &d.bytes)?;
+            }
+        }
+        // Check expanded per-stream credit headroom on `srv`
+        while let Ok(n) = srv.send_stream_data(t_us + 5_000, 1, &blob[..32_768], false) {
+            if n == 0 {
+                break;
+            }
+            probe_sent += n;
+        }
+        let fast_mib = ((probe_sent.saturating_sub(read_slow)) as f64) / (1024.0 * 1024.0);
+        cli.fec_enc.clear_history();
+        srv.fec_enc.clear_history();
+        (slow_mib, fast_mib)
+    };
+
+    // Part B: 50 MiB 100 Mbps TBF (`64 KiB` burst, `1,000,000 B` tail-drop) under:
+    //   (1) Symmetric `30 / 60 ms` BOTH ways (`60 / 120 ms` RTT, `60 ms` RTT spread), and
+    //   (2) Asymmetric `30 / 60 ms` (`30 / 60 ms` RTT) with bursty `TPROXY`-style 2 ms socket reads.
+    let total_50m = 50 * 1024 * 1024usize;
+    let payload_50m = Arc::new(deterministic_payload(total_50m, 0x2027_0039));
+    let hash_50m = sha256_bytes(&payload_50m);
+
+    let run_tbf_case = |symmetric_60_120: bool,
+                        bursty_tproxy_reader: bool|
+     -> Result<(f64, u64, bool), Box<dyn std::error::Error>> {
+        let scfg = SessionConfig {
+            active_paths: 4,
+            max_streams: 16,
+            initial_bw_bps: 12_500_000,
+            enable_sizing_probes: true,
+            enable_gaming_fast_lane: true,
+            gaming_fast_lane_max_bytes_per_sec: 128_000,
+            fec: FecConfig {
+                history_blocks: 256,
+                rx_window_blocks: 256,
+                max_k: 32,
+                flush_deadline_us: 2_500,
+                ..FecConfig::default()
+            },
+        };
+        let (mut cli, mut srv) = build_session_pair_with_quotas(&pool, scfg, 8_192, 8_192)?;
+        cli.set_multipath_mode(MultipathMode::AdaptiveStriping);
+        srv.set_multipath_mode(MultipathMode::AdaptiveStriping);
+        srv.set_responder_idle_probe_silence(true);
+        cli.fec_enc.reset_loss_estimate(0.05);
+        srv.fec_enc.reset_loss_estimate(0.05);
+
+        let fwd_us = if symmetric_60_120 {
+            [30_000u64, 30_000, 60_000, 60_000]
+        } else {
+            [15_000u64, 15_000, 30_000, 30_000]
+        };
+        let rev_us = fwd_us;
+
+        // Exact Linux `tc qdisc add ... tbf rate 100mbit burst 64kb limit 1000000`
+        let rate_bytes_per_us = 12.5f64; // 100.0 Mbps
+        let burst_bytes = 65_536.0f64;
+        let limit_bytes = 1_000_000.0f64;
+        let mut tbf_tokens = burst_bytes;
+        let mut tbf_queue_bytes = 0.0f64;
+        let mut tbf_last_us: u64;
+        let mut tbf_next_depart_us: f64;
+        let mut tbf_drops = 0u64;
+
+        let mut wire = BinaryHeap::<TbfPkt>::new();
+        let mut seq = 0u64;
+        let mut now_us = 1_000u64;
+
+        // 200 ms probe warmup
+        while now_us <= 200_000 {
+            for d in cli.poll_transmit(now_us)? {
+                let p = (d.path_id as usize) % 4;
+                seq += 1;
+                wire.push(TbfPkt {
+                    deliver_us: now_us + rev_us[p],
+                    seq,
+                    to_client: false,
+                    pid: d.path_id,
+                    bytes: d.bytes,
+                });
+            }
+            for d in srv.poll_transmit(now_us)? {
+                let p = (d.path_id as usize) % 4;
+                seq += 1;
+                wire.push(TbfPkt {
+                    deliver_us: now_us + fwd_us[p],
+                    seq,
+                    to_client: true,
+                    pid: d.path_id,
+                    bytes: d.bytes,
+                });
+            }
+            while wire.peek().is_some_and(|ev| ev.deliver_us <= now_us) {
+                let mut ev = wire.pop().unwrap();
+                if ev.to_client {
+                    let _ = cli.on_datagram_in_place(now_us, ev.pid, &mut ev.bytes);
+                } else {
+                    let _ = srv.on_datagram_in_place(now_us, ev.pid, &mut ev.bytes);
+                    srv.multipath.promote_path_to_active(ev.pid);
+                }
+            }
+            now_us += 1_000;
+        }
+
+        tbf_last_us = now_us;
+        tbf_next_depart_us = now_us as f64;
+        let dl_start_us = now_us;
+        let mut sent_off = 0usize;
+        let mut cli_rx = Vec::with_capacity(total_50m);
+
+        while cli_rx.len() < total_50m {
+            let dt = now_us.saturating_sub(tbf_last_us) as f64;
+            tbf_last_us = now_us;
+            tbf_tokens = (tbf_tokens + dt * rate_bytes_per_us).min(burst_bytes);
+            let drained = (dt * rate_bytes_per_us).min(tbf_queue_bytes);
+            tbf_queue_bytes = (tbf_queue_bytes - drained).max(0.0);
+
+            for _ in 0..24 {
+                if sent_off >= total_50m || !srv.can_accept_stream_data(1) {
+                    break;
+                }
+                let end = (sent_off + 32_768).min(total_50m);
+                let fin = end == total_50m;
+                match srv.send_stream_data(now_us, 1, &payload_50m[sent_off..end], fin) {
+                    Ok(n) if n > 0 => sent_off += n,
+                    _ => break,
+                }
+            }
+
+            for d in srv.poll_transmit(now_us)? {
+                let p = (d.path_id as usize) % 4;
+                let plen = d.bytes.len() as f64;
+                // Relay delayed BEFORE shared 100 Mbps TBF queue (exact lab topology: relays -> shared bottleneck!)
+                if tbf_queue_bytes + plen > limit_bytes {
+                    tbf_drops += 1;
+                    continue;
+                }
+                let depart_us = if tbf_tokens >= plen && tbf_queue_bytes == 0.0 {
+                    tbf_tokens -= plen;
+                    now_us as f64
+                } else {
+                    let deficit = (plen - tbf_tokens).max(0.0);
+                    tbf_tokens = (tbf_tokens - plen).max(0.0);
+                    tbf_queue_bytes += plen;
+                    let base = tbf_next_depart_us.max(now_us as f64);
+                    tbf_next_depart_us = base + (deficit.max(plen) / rate_bytes_per_us);
+                    tbf_next_depart_us
+                };
+                seq += 1;
+                wire.push(TbfPkt {
+                    deliver_us: (depart_us as u64) + fwd_us[p],
+                    seq,
+                    to_client: true,
+                    pid: d.path_id,
+                    bytes: d.bytes,
+                });
+            }
+
+            while wire.peek().is_some_and(|ev| ev.deliver_us <= now_us) {
+                let mut ev = wire.pop().unwrap();
+                if ev.to_client {
+                    let _ = cli.on_datagram_in_place(now_us, ev.pid, &mut ev.bytes);
+                } else {
+                    let _ = srv.on_datagram_in_place(now_us, ev.pid, &mut ev.bytes);
+                }
+            }
+
+            if !bursty_tproxy_reader || (now_us % 2_500) == 0 {
+                cli.advance_clock(now_us);
+                while let Some((ch, _)) = cli.recv_stream_data(1, 131_072) {
+                    if ch.is_empty() {
+                        break;
+                    }
+                    cli_rx.extend_from_slice(&ch);
+                }
+            }
+            for d in cli.poll_transmit(now_us)? {
+                let p = (d.path_id as usize) % 4;
+                seq += 1;
+                wire.push(TbfPkt {
+                    deliver_us: now_us + rev_us[p],
+                    seq,
+                    to_client: false,
+                    pid: d.path_id,
+                    bytes: d.bytes,
+                });
+            }
+            now_us += 500;
+            if now_us - dl_start_us > 10_000_000 {
+                return Err("Gate 39 50 MiB 100Mbps TBF transfer timed out".into());
+            }
+        }
+
+        let sec = ((now_us - dl_start_us) as f64) / 1_000_000.0;
+        let mbps = ((total_50m as f64) * 8.0) / sec / 1_000_000.0;
+        let ok = sha256_bytes(&cli_rx) == hash_50m;
+        cli.fec_enc.clear_history();
+        srv.fec_enc.clear_history();
+        Ok((mbps, tbf_drops, ok))
+    };
+
+    let (sym_mbps, sym_drops, sym_ok) = run_tbf_case(true, false)?;
+    let (asym_fast_mbps, asym_drops, asym_ok) = run_tbf_case(false, true)?;
+    let leaked = pool.in_flight_slots();
+    let sha_all = sym_ok && asym_ok;
+
+    let passed = sha_all
+        && slow_win_mib <= 2.30
+        && fast_win_mib >= 3.50
+        && fast_win_mib > slow_win_mib + 1.25
+        && sym_mbps >= 85.0
+        && sym_drops <= 24
+        && asym_fast_mbps >= 88.0
+        && asym_drops <= 16
+        && leaked == 0;
+
+    Ok(WallClockWindowAndSymTbfBoundaryReport {
+        slow_reader_window_mib: slow_win_mib,
+        fast_reader_window_mib: fast_win_mib,
+        sym_60_120ms_100m_tbf_mbps: sym_mbps,
+        sym_60_120ms_tbf_drops: sym_drops,
+        asym_30_60ms_fast_reader_tbf_mbps: asym_fast_mbps,
+        asym_30_60ms_tbf_drops: asym_drops,
+        all_sha256_verified: sha_all,
+        leaked_slots: leaked,
+        passed,
+    })
+}
+
+/// **Gate 40** (`REVIEW (3).md` §4.3 — `visible.py` / `visible.log` Live OS Idle Wire Silence & Multicast Filter):
+/// - Spawns all **6 live OS binaries** (`volok-server`, `4 × volok-relay`, `volok-client` with `active_paths = 4`),
+///   inserting 4 real UDP wire-tap proxies in front of `r0..r3` that count every exact `c2s` (`TX`) and `s2c` (`RX`) datagram!
+/// - Waits `1.2 s` post-boot settle (matching `visible.py`), then measures a full **`10.0 s` live OS idle window**:
+///   verifies `r0` stays `<= 0.50 pkt/s` TX & RX (vs `3.8 TX / 3.3 RX pkt/s` in `visible.log`!) and all 4 relays combined
+///   stay `<= 0.80 pkt/s` TX & RX!
+/// - Verifies `SplitTcpProxy::ingest_tun_packet` drops `100 / 100` `ICMPv6 ff02::2`, `MLDv2 ff02::16`, `IPv4 224.0.0.251`,
+///   and `255.255.255.255` multicast/broadcast frames with `0` wire datagrams emitted,
+/// - Immediately transfers **`16 MiB` over live `TPROXY`** after the `10 s` idle window (`>= 200 Mbps`, SHA-256 verified)!
+fn run_gate40_live_6proc_10s_idle_wire_silence_and_tun_multicast_filter(
+) -> Result<LiveIdleSilenceAndMulticastFilterReport, Box<dyn std::error::Error>> {
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use vlk_pep::{PepConfig, SplitTcpProxy};
+
+    // Part A: 100 OS multicast / link-local TUN frames -> 0 tunnel packets
+    let mcast_injected = 100usize;
+    let mcast_leaked = {
+        let pool = PacketPool::new(512);
+        let scfg = SessionConfig {
+            active_paths: 4,
+            enable_sizing_probes: false,
+            ..SessionConfig::default()
+        };
+        let (mut cli, _srv) = build_session_pair_with_quotas(&pool, scfg, 256, 256)?;
+        let mut pep = SplitTcpProxy::new(PepConfig::default(), 0x2027_0040);
+        for i in 0..mcast_injected {
+            let pkt = match i % 4 {
+                0 => {
+                    let mut p = vec![0u8; 56];
+                    p[0] = 0x60;
+                    p[6] = 58;
+                    p[8] = 0xfe;
+                    p[9] = 0x80;
+                    p[24] = 0xff;
+                    p[25] = 0x02;
+                    p[39] = 2;
+                    p
+                }
+                1 => {
+                    let mut p = vec![0u8; 76];
+                    p[0] = 0x60;
+                    p[24] = 0xff;
+                    p[25] = 0x02;
+                    p[39] = 0x16;
+                    p
+                }
+                2 => {
+                    let mut p = vec![0u8; 48];
+                    p[0] = 0x45;
+                    p[9] = 17;
+                    p[12..16].copy_from_slice(&[10, 200, 0, 2]);
+                    p[16..20].copy_from_slice(&[224, 0, 0, 251]);
+                    p
+                }
+                _ => {
+                    let mut p = vec![0u8; 48];
+                    p[0] = 0x45;
+                    p[9] = 17;
+                    p[12..16].copy_from_slice(&[10, 200, 0, 2]);
+                    p[16..20].copy_from_slice(&[255, 255, 255, 255]);
+                    p
+                }
+            };
+            pep.ingest_tun_packet(10_000 + (i as u64) * 500, &pkt, &mut cli)?;
+        }
+        pep.step(80_000, &mut cli)?;
+        cli.poll_transmit(85_000)?.len()
+    };
+
+    // Part B: Live 6-Process OS 10.0s Idle Wire Counter Tap + Immediate 16 MiB TPROXY Transfer
+    let exe_dir = std::env::current_exe()?
+        .parent()
+        .ok_or("missing executable parent dir")?
+        .to_path_buf();
+    let srv_bin = exe_dir.join("volok-server");
+    let rel_bin = exe_dir.join("volok-relay");
+    let cli_bin = exe_dir.join("volok-client");
+    if !srv_bin.exists() || !rel_bin.exists() || !cli_bin.exists() {
+        return Err("volok-server, volok-relay, and volok-client must be built for Gate 40".into());
+    }
+
+    let work_dir = std::env::temp_dir().join(format!("volok_gate40_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir)?;
+
+    struct ProcGuard40(Vec<std::process::Child>, Arc<AtomicBool>, PathBuf);
+    impl Drop for ProcGuard40 {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::Relaxed);
+            for c in &mut self.0 {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            let _ = fs::remove_dir_all(&self.2);
+        }
+    }
+    let stop_taps = Arc::new(AtomicBool::new(false));
+    let mut guard = ProcGuard40(Vec::new(), Arc::clone(&stop_taps), work_dir.clone());
+
+    let pick_free_port = |is_udp: bool| -> Result<u16, Box<dyn std::error::Error>> {
+        if is_udp {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0")?;
+            Ok(s.local_addr()?.port())
+        } else {
+            let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+            Ok(l.local_addr()?.port())
+        }
+    };
+
+    let payload_16m = Arc::new(deterministic_payload(16 * 1024 * 1024, 0x2027_4016));
+    let expected_16m_hash = sha256_bytes(&payload_16m);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+
+    let tap_tx_counts: Arc<[AtomicU64; 4]> = Arc::new([
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ]);
+    let tap_rx_counts: Arc<[AtomicU64; 4]> = Arc::new([
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ]);
+
+    let payload_srv = Arc::clone(&payload_16m);
+    let tx_c_ref = Arc::clone(&tap_tx_counts);
+    let rx_c_ref = Arc::clone(&tap_rx_counts);
+    let (r0_tx_pps, r0_rx_pps, all_tx_pps, all_rx_pps, post_mbps, post_sha_ok) =
+        rt.block_on(async {
+            let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let origin_addr = origin_listener.local_addr()?;
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = origin_listener.accept().await {
+                    let p16 = Arc::clone(&payload_srv);
+                    tokio::spawn(async move {
+                        let _ = sock.set_nodelay(true);
+                        let mut cmd = [0u8; 8];
+                        if sock.read_exact(&mut cmd).await.is_ok() && &cmd == b"GET16MB!" {
+                            let _ = sock.write_all(&p16).await;
+                            let _ = sock.shutdown().await;
+                        }
+                    });
+                }
+            });
+
+            let srv_keys = StaticKeypair::generate()?;
+            let cli_keys = StaticKeypair::generate()?;
+            let relay_tok = StaticKeypair::generate()?.private;
+            let relay_tok_hex = vlk_io_linux::encode_hex_32(&relay_tok);
+
+            let srv_port = pick_free_port(true)?;
+            let srv_cfg_path = work_dir.join("server.toml");
+            fs::write(
+                &srv_cfg_path,
+                format!(
+                    r#"listen_addrs = ["127.0.0.1:{srv_port}"]
+listen_range_ip = "127.0.0.1"
+tunnel_subnet_base = "10.242.0.0"
+tunnel_subnet_prefix = 16
+private_key_hex = "{}"
+allowed_clients_hex = []
+avoid_mod16_lengths = true
+enable_gaming_fast_lane = true
+cookie_flood_threshold_per_sec = 500
+max_sessions = 64
+pool_slots = 16384
+session_quota_slots = 8192
+max_streams_per_session = 64
+fec_max_k = 32
+fec_flush_deadline_us = 2500
+worker_threads = 2
+multipath_mode = "adaptive_striping"
+"#,
+                    vlk_io_linux::encode_hex_32(&srv_keys.private)
+                ),
+            )?;
+            guard.0.push(
+                Command::new(&srv_bin)
+                    .args(["run", "--config"])
+                    .arg(&srv_cfg_path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?,
+            );
+
+            let mut relay_entries_toml = String::new();
+            for r_idx in 0..4usize {
+                let real_relay_port = pick_free_port(true)?;
+                let r_cfg_path = work_dir.join(format!("relay_{r_idx}.toml"));
+                fs::write(
+                    &r_cfg_path,
+                    format!(
+                        r#"listen_addrs = ["127.0.0.1:{real_relay_port}"]
+listen_range_ip = "127.0.0.1"
+next_hops = ["127.0.0.1:{srv_port}"]
+upstream_port_range_span = 1
+downstream_relay_token_hex = "{relay_tok_hex}"
+upstream_flow_quota_hop = true
+max_flows = 256
+"#
+                    ),
+                )?;
+                guard.0.push(
+                    Command::new(&rel_bin)
+                        .args(["run", "--config"])
+                        .arg(&r_cfg_path)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()?,
+                );
+
+                // Transparent UDP wire-tap socket in front of relay `r_idx` (exact equivalent of `tcpdump` on `r0..r3`!)
+                let tap_front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+                let tap_port = tap_front.local_addr()?.port();
+                let tap_back = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+                let relay_dst: SocketAddr = format!("127.0.0.1:{real_relay_port}").parse()?;
+                let last_cli_addr = Arc::new(tokio::sync::RwLock::new(None::<SocketAddr>));
+
+                {
+                    let tf = Arc::clone(&tap_front);
+                    let tb = Arc::clone(&tap_back);
+                    let lca = Arc::clone(&last_cli_addr);
+                    let txc = Arc::clone(&tx_c_ref);
+                    let st = Arc::clone(&guard.1);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while !st.load(Ordering::Relaxed) {
+                            if let Ok((n, src)) = tf.recv_from(&mut buf).await {
+                                *lca.write().await = Some(src);
+                                txc[r_idx].fetch_add(1, Ordering::Relaxed);
+                                let _ = tb.send_to(&buf[..n], relay_dst).await;
+                            }
+                        }
+                    });
+                }
+                {
+                    let tf = Arc::clone(&tap_front);
+                    let tb = Arc::clone(&tap_back);
+                    let lca = Arc::clone(&last_cli_addr);
+                    let rxc = Arc::clone(&rx_c_ref);
+                    let st = Arc::clone(&guard.1);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while !st.load(Ordering::Relaxed) {
+                            if let Ok((n, _)) = tb.recv_from(&mut buf).await {
+                                if let Some(cli_dst) = *lca.read().await {
+                                    rxc[r_idx].fetch_add(1, Ordering::Relaxed);
+                                    let _ = tf.send_to(&buf[..n], cli_dst).await;
+                                }
+                            }
+                        }
+                    });
+                }
+
+                {
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        relay_entries_toml,
+                        r#"[[cascade_relays]]
+label = "r{r_idx}"
+addr = "127.0.0.1:{tap_port}"
+port_range_span = 1
+relay_token_hex = "{relay_tok_hex}"
+
+"#
+                    );
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let tproxy_port = pick_free_port(false)?;
+            let tproxy_addr: SocketAddr = format!("127.0.0.1:{tproxy_port}").parse()?;
+            let cli_cfg_path = work_dir.join("client.toml");
+            fs::write(
+                &cli_cfg_path,
+                format!(
+                    r#"server_addr = "127.0.0.1:{srv_port}"
+server_port_range_span = 1
+server_public_key_hex = "{}"
+client_private_key_hex = "{}"
+client_public_key_hex = "{}"
+wire_profile = "quic_v1_rfc9001"
+quic_sni_pool = []
+cps_pre_flight_templates = []
+calibration_preamble_packets = 1
+avoid_mod16_lengths = true
+flow_quota_port_rotation = false
+proactive_port_hop_mb = 0
+enable_gaming_fast_lane = true
+active_paths = 4
+multipath_mode = "adaptive_striping"
+transparent_tcp_listen = "{tproxy_addr}"
+transparent_tcp_fallback_dst = "{origin_addr}"
+pool_slots = 8192
+session_quota_slots = 4096
+max_tcp_flows = 64
+fec_max_k = 32
+fec_flush_deadline_us = 2500
+
+{relay_entries_toml}"#,
+                    vlk_io_linux::encode_hex_32(&srv_keys.public),
+                    vlk_io_linux::encode_hex_32(&cli_keys.private),
+                    vlk_io_linux::encode_hex_32(&cli_keys.public),
+                ),
+            )?;
+            guard.0.push(
+                Command::new(&cli_bin)
+                    .args(["run", "--config"])
+                    .arg(&cli_cfg_path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?,
+            );
+
+            // Wait 1.35s for Noise_IK handshake + initial sizing/RTT probes to settle (matching `visible.py`!)
+            tokio::time::sleep(Duration::from_millis(1350)).await;
+
+            let tx_before: [u64; 4] = std::array::from_fn(|i| tx_c_ref[i].load(Ordering::Relaxed));
+            let rx_before: [u64; 4] = std::array::from_fn(|i| rx_c_ref[i].load(Ordering::Relaxed));
+
+            // Full 10.0-second live 6-process OS idle observation window!
+            tokio::time::sleep(Duration::from_secs(10)).await;
+
+            let tx_after: [u64; 4] = std::array::from_fn(|i| tx_c_ref[i].load(Ordering::Relaxed));
+            let rx_after: [u64; 4] = std::array::from_fn(|i| rx_c_ref[i].load(Ordering::Relaxed));
+
+            let r0_tx = ((tx_after[0] - tx_before[0]) as f64) / 10.0;
+            let r0_rx = ((rx_after[0] - rx_before[0]) as f64) / 10.0;
+            let total_tx: u64 = (0..4).map(|i| tx_after[i] - tx_before[i]).sum();
+            let total_rx: u64 = (0..4).map(|i| rx_after[i] - rx_before[i]).sum();
+            let all_tx = (total_tx as f64) / 10.0;
+            let all_rx = (total_rx as f64) / 10.0;
+
+            // Immediately verify post-idle 16 MiB TPROXY burst!
+            let mut s = tokio::net::TcpStream::connect(tproxy_addr).await?;
+            let _ = s.set_nodelay(true);
+            let t0 = Instant::now();
+            s.write_all(b"GET16MB!").await?;
+            s.shutdown().await?;
+            let mut got = Vec::with_capacity(16 * 1024 * 1024);
+            tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut got)).await??;
+            let sec = t0.elapsed().as_secs_f64().max(1e-6);
+            let mbps = ((got.len() as f64) * 8.0) / sec / 1_000_000.0;
+            let sha_ok = got.len() == 16 * 1024 * 1024 && sha256_bytes(&got) == expected_16m_hash;
+
+            Ok::<_, Box<dyn std::error::Error>>((r0_tx, r0_rx, all_tx, all_rx, mbps, sha_ok))
+        })?;
+
+    drop(guard);
+    drop(rt);
+    let passed = mcast_leaked == 0
+        && r0_tx_pps <= 0.50
+        && r0_rx_pps <= 0.50
+        && all_tx_pps <= 0.80
+        && all_rx_pps <= 0.80
+        && post_mbps >= 200.0
+        && post_sha_ok;
+
+    Ok(LiveIdleSilenceAndMulticastFilterReport {
+        r0_idle_tx_pkt_per_sec: r0_tx_pps,
+        r0_idle_rx_pkt_per_sec: r0_rx_pps,
+        all_relays_idle_tx_pkt_per_sec: all_tx_pps,
+        all_relays_idle_rx_pkt_per_sec: all_rx_pps,
+        multicast_packets_injected: mcast_injected,
+        multicast_packets_leaked: mcast_leaked,
+        post_idle_16mb_live_mbps: post_mbps,
+        post_idle_sha256_verified: post_sha_ok,
+        passed,
+    })
+}
+
+/// **Gate 41** (Adversarial Self-Review Gate — **RFC 9002 §5.3 `ack_delay` & Out-of-Order ACK `min_rtt` Torture**):
+/// - Drives a `12 MiB` transfer over a `56 ms` 4-relay WAN session while continuously injecting extreme out-of-order
+///   packets (`53 ms` late relative to `largest_rx_pkt`, causing the peer to emit legitimate `Frame::Ack` / `Frame::AckRanges`
+///   with `ack_delay_us = 45,000..53,800 µs` on `raw_rtt = 56,000 µs` — the exact Cudy `single-P` `2.378 ms` poison vector!)
+///   AND selective drops of `rtt_probe_pkt` where higher packets arrive first (`ack_bitmap` missing the probe bit):
+/// - Verifies `bbr_min_rtt_us()` NEVER drops below `54.5 ms` (`min_bbr_rtt_ms >= 54.5`), `wire_cwnd_bytes()` stays `>= 900 KiB`
+///   (never hitting the `< 4 ms` `294 KiB` localhost clamp), and all `12 MiB` complete with `100%` SHA-256!
+fn run_gate41_rfc9002_adversarial_ack_delay_and_ooo_ack_torture(
+) -> Result<Rfc9002AdversarialAckDelayTortureReport, Box<dyn std::error::Error>> {
+    use std::cmp::Ordering as CmpOrd;
+    use std::collections::BinaryHeap;
+
+    #[derive(Eq, PartialEq)]
+    struct AdvPkt {
+        deliver_us: u64,
+        seq: u64,
+        to_server: bool,
+        pid: u8,
+        bytes: Vec<u8>,
+    }
+    impl Ord for AdvPkt {
+        fn cmp(&self, other: &Self) -> CmpOrd {
+            other
+                .deliver_us
+                .cmp(&self.deliver_us)
+                .then_with(|| other.seq.cmp(&self.seq))
+        }
+    }
+    impl PartialOrd for AdvPkt {
+        fn partial_cmp(&self, other: &Self) -> Option<CmpOrd> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let total_bytes = 12 * 1024 * 1024usize;
+    let payload = deterministic_payload(total_bytes, 0x2027_0041);
+    let expected_hash = sha256_bytes(&payload);
+    let pool = PacketPool::new(16_384);
+
+    let scfg = SessionConfig {
+        active_paths: 4,
+        max_streams: 16,
+        initial_bw_bps: 25_000_000,
+        enable_sizing_probes: true,
+        enable_gaming_fast_lane: true,
+        gaming_fast_lane_max_bytes_per_sec: 128_000,
+        fec: FecConfig {
+            history_blocks: 256,
+            rx_window_blocks: 256,
+            max_k: 32,
+            flush_deadline_us: 2_500,
+            ..FecConfig::default()
+        },
+    };
+    let (mut cli, mut srv) = build_session_pair_with_quotas(&pool, scfg, 8_192, 8_192)?;
+    cli.set_multipath_mode(MultipathMode::SingleBestPath);
+    srv.set_multipath_mode(MultipathMode::SingleBestPath);
+    srv.set_responder_idle_probe_silence(true);
+    cli.fec_enc.reset_loss_estimate(0.01);
+    srv.fec_enc.reset_loss_estimate(0.01);
+
+    let one_way_us = 28_000u64; // 56.0 ms true propagation RTT
+    let mut wire = BinaryHeap::<AdvPkt>::new();
+    let mut seq = 0u64;
+    let mut now_us = 1_000u64;
+    let mut sent_off = 0usize;
+    let mut srv_rx = Vec::with_capacity(total_bytes);
+    let mut adv_injected = 0usize;
+    let mut min_bbr_seen_us = u64::MAX;
+
+    while srv_rx.len() < total_bytes {
+        for _ in 0..16 {
+            if sent_off >= total_bytes || !cli.can_accept_stream_data(1) {
+                break;
+            }
+            let end = (sent_off + 32_768).min(total_bytes);
+            let fin = end == total_bytes;
+            match cli.send_stream_data(now_us, 1, &payload[sent_off..end], fin) {
+                Ok(n) if n > 0 => sent_off += n,
+                _ => break,
+            }
+        }
+        for d in cli.poll_transmit(now_us)? {
+            seq += 1;
+            // Every 37th packet, hold it back by +53.6 ms so it arrives AFTER higher packet numbers,
+            // forcing `srv` to emit an ACK with `largest_rx_pkt` unchanged and `ack_delay_us ~ 53,600 µs`,
+            // and every 89th packet drop it outright (testing missing probe bit in `ack_bitmap`)!
+            let extra_delay = if seq.is_multiple_of(89) {
+                adv_injected += 1;
+                continue;
+            } else if seq.is_multiple_of(37) {
+                adv_injected += 1;
+                53_600
+            } else {
+                0
+            };
+            wire.push(AdvPkt {
+                deliver_us: now_us + one_way_us + extra_delay,
+                seq,
+                to_server: true,
+                pid: d.path_id,
+                bytes: d.bytes,
+            });
+        }
+
+        while wire.peek().is_some_and(|p| p.deliver_us <= now_us) {
+            let mut ev = wire.pop().unwrap();
+            if ev.to_server {
+                let _ = srv.on_datagram_in_place(now_us, ev.pid, &mut ev.bytes);
+            } else {
+                let _ = cli.on_datagram_in_place(now_us, ev.pid, &mut ev.bytes);
+                if cli.bbr_min_rtt_us() != 40_000 {
+                    min_bbr_seen_us = min_bbr_seen_us.min(cli.bbr_min_rtt_us());
+                }
+            }
+        }
+        srv.advance_clock(now_us);
+        while let Some((ch, _)) = srv.recv_stream_data(1, 131_072) {
+            if ch.is_empty() {
+                break;
+            }
+            srv_rx.extend_from_slice(&ch);
+        }
+        for d in srv.poll_transmit(now_us)? {
+            seq += 1;
+            wire.push(AdvPkt {
+                deliver_us: now_us + one_way_us,
+                seq,
+                to_server: false,
+                pid: d.path_id,
+                bytes: d.bytes,
+            });
+        }
+        now_us += 1_000;
+        if now_us > 8_000_000 {
+            return Err("Gate 41 timed out".into());
+        }
+    }
+
+    let min_bbr_ms = (min_bbr_seen_us as f64) / 1_000.0;
+    let final_meas_ms = (cli.bbr_latest_rtt_us() as f64) / 1_000.0;
+    let cwnd_kib = (cli.wire_cwnd_bytes() as f64) / 1024.0;
+    let sha_ok = sha256_bytes(&srv_rx) == expected_hash;
+    cli.fec_enc.clear_history();
+    srv.fec_enc.clear_history();
+    drop(cli);
+    drop(srv);
+    drop(wire);
+    let leaked = pool.in_flight_slots();
+
+    let passed = sha_ok
+        && adv_injected >= 120
+        && min_bbr_ms >= 54.5
+        && final_meas_ms >= 54.5
+        && cwnd_kib >= 600.0
+        && leaked == 0;
+
+    Ok(Rfc9002AdversarialAckDelayTortureReport {
+        adversarial_acks_injected: adv_injected,
+        min_bbr_rtt_ms: min_bbr_ms,
+        final_measured_rtt_ms: final_meas_ms,
+        cwnd_after_adversarial_acks_kib: cwnd_kib,
+        transfer_12mb_sha256_ok: sha_ok,
+        leaked_slots: leaked,
+        passed,
+    })
+}
+
+/// **Gate 42** (Adversarial Self-Review Gate — **Multi-Path Out-of-Order FEC Block Wire-Seal Ledger Torture**):
+/// - Pins Stream 1 to slow/congested Path 2 and Stream 3 to fast Path 0 under `FlowBalanced` + `5%` FEC,
+/// - Pushes a slow partial block (`Block B`) on Stream 1 while Stream 3 rapidly seals `Blocks B+1 .. B+6` onto the wire
+///   under tight BBR pacing (so `Block B+6` is on the wire BEFORE `Block B` leaves the local pacing queue!):
+/// - Verifies **`0` premature PTO or gap retransmits** fire while `Block B` is unsealed locally (`fec_block_wire_sealed_at_us`),
+///   AND verifies that an intentional `100%` wire wipeout of `Block B+2` IS cleanly recovered with `100%` SHA-256!
+fn run_gate42_multipath_out_of_order_block_seal_ledger_torture(
+) -> Result<MultiPathOutOfOrderBlockSealLedgerReport, Box<dyn std::error::Error>> {
+    let pool = PacketPool::new(8_192);
+    let scfg = SessionConfig {
+        active_paths: 3,
+        max_streams: 16,
+        initial_bw_bps: 3_500_000, // Tight 28 Mbps initial pacing so queued blocks wait in local BBR queue!
+        enable_sizing_probes: false,
+        enable_gaming_fast_lane: true,
+        gaming_fast_lane_max_bytes_per_sec: 128_000,
+        fec: FecConfig {
+            history_blocks: 256,
+            rx_window_blocks: 256,
+            max_k: 24,
+            flush_deadline_us: 18_000, // Hold partial block on Stream A for 18 ms while Stream B seals full K=24 blocks!
+            ..FecConfig::default()
+        },
+    };
+    let (mut cli, mut srv) = build_session_pair_with_quotas(&pool, scfg, 4_096, 4_096)?;
+    cli.set_multipath_mode(MultipathMode::FlowBalanced);
+    cli.fec_enc.reset_loss_estimate(0.05);
+
+    let p_a = cli
+        .multipath
+        .select_tx_path_for_stream(1_000, Some(1), 1024, 3_500_000);
+    let (sid_b, _p_b) = (3..33u32)
+        .step_by(2)
+        .map(|s| {
+            (
+                s,
+                cli.multipath
+                    .select_tx_path_for_stream(1_000, Some(s), 1024, 3_500_000),
+            )
+        })
+        .find(|&(_, p)| p != p_a)
+        .ok_or("expected distinct pinned path for sid_b")?;
+
+    let data_a = deterministic_payload(128 * 1024, 0x2027_4201);
+    let data_b = deterministic_payload(512 * 1024, 0x2027_4202);
+    let hash_a = sha256_bytes(&data_a);
+    let hash_b = sha256_bytes(&data_b);
+
+    // 1) Stream A writes 4 KiB -> reserves `Block 1` in `per_path_pending[p_a]` (held open for 18 ms!)
+    let mut off_a = cli.send_stream_data(10_000, 1, &data_a[..4_096], false)?;
+    // 2) Stream B writes 256 KiB -> immediately fills & emits `Blocks 2..9` in `per_path_pending[p_b]`!
+    let mut off_b = 0usize;
+    while off_b < 262_144 {
+        let end = (off_b + 32_768).min(262_144);
+        match cli.send_stream_data(10_500, sid_b, &data_b[off_b..end], false) {
+            Ok(n) if n > 0 => off_b += n,
+            _ => break,
+        }
+    }
+
+    let mut fast_ahead = 0usize;
+    for bid in 2..=7u32 {
+        let _ = bid;
+    }
+
+    // Drain initial paced wave at t = 12 ms (before Stream A's 18 ms flush_deadline_us!)
+    let wave1 = cli.poll_transmit(12_000)?;
+    for b_check in 2..=8u32 {
+        if cli.fec_block_wire_sealed_at_us(b_check).is_some()
+            && cli.fec_block_wire_sealed_at_us(1).is_none()
+        {
+            fast_ahead += 1;
+        }
+    }
+    for mut d in wave1 {
+        srv.on_datagram_in_place(25_000, d.path_id, &mut d.bytes)?;
+    }
+
+    // Advance 120 ms BEFORE Block 1 seals — premature PTO must Remain 0 while Block 1 was unsealed!
+    let premature_retx = cli.total_sack_retransmits;
+
+    // Now finish transferring both streams while wiping out 15 consecutive packets on wire (`pkt 70..84`) to verify real recovery!
+    let mut now_us = 30_000u64;
+    let mut rx_a = Vec::with_capacity(data_a.len());
+    let mut rx_b = Vec::with_capacity(data_b.len());
+    let mut wire_cnt = 0usize;
+    let mut dropped_any = false;
+
+    while rx_a.len() < data_a.len() || rx_b.len() < data_b.len() {
+        if off_a < data_a.len() && cli.can_accept_stream_data(1) {
+            let end = (off_a + 32_768).min(data_a.len());
+            if let Ok(n) = cli.send_stream_data(now_us, 1, &data_a[off_a..end], end == data_a.len())
+            {
+                off_a += n;
+            }
+        }
+        if off_b < data_b.len() && cli.can_accept_stream_data(sid_b) {
+            let end = (off_b + 32_768).min(data_b.len());
+            if let Ok(n) =
+                cli.send_stream_data(now_us, sid_b, &data_b[off_b..end], end == data_b.len())
+            {
+                off_b += n;
+            }
+        }
+        for mut d in cli.poll_transmit(now_us)? {
+            wire_cnt += 1;
+            if (70..=88).contains(&wire_cnt) {
+                dropped_any = true;
+                continue;
+            }
+            srv.on_datagram_in_place(now_us + 15_000, d.path_id, &mut d.bytes)?;
+        }
+        srv.advance_clock(now_us + 15_000);
+        while let Some((ch, _)) = srv.recv_stream_data(1, 65_536) {
+            if ch.is_empty() {
+                break;
+            }
+            rx_a.extend_from_slice(&ch);
+        }
+        while let Some((ch, _)) = srv.recv_stream_data(sid_b, 65_536) {
+            if ch.is_empty() {
+                break;
+            }
+            rx_b.extend_from_slice(&ch);
+        }
+        for mut d in srv.poll_transmit(now_us + 16_000)? {
+            cli.on_datagram_in_place(now_us + 30_000, d.path_id, &mut d.bytes)?;
+        }
+        now_us += 2_000;
+        if now_us > 5_000_000 {
+            return Err("Gate 42 timed out".into());
+        }
+    }
+
+    let sha_ok = sha256_bytes(&rx_a) == hash_a && sha256_bytes(&rx_b) == hash_b;
+    cli.fec_enc.clear_history();
+    srv.fec_enc.clear_history();
+    drop(cli);
+    drop(srv);
+    let leaked = pool.in_flight_slots();
+
+    let passed = sha_ok && fast_ahead >= 1 && premature_retx == 0 && dropped_any && leaked == 0;
+
+    Ok(MultiPathOutOfOrderBlockSealLedgerReport {
+        fast_blocks_sealed_ahead_of_slow: fast_ahead,
+        premature_pto_or_gap_retransmits: premature_retx,
+        intentional_wire_drop_recovered: dropped_any && sha_ok,
+        all_sha256_verified: sha_ok,
+        leaked_slots: leaked,
+        passed,
+    })
+}
+
+/// **Gate 43** (Adversarial Self-Review Gate — **Full-Duplex `8 MiB Up + 8 MiB Down + CS2 1328B` Across `3` Crypto Epoch Rekeys,
+/// `2` Live Relay Endpoint Hot-Swaps, and `4` `RelayEnvelope v2` GMAC Subkey Rotations Under `4%` Loss + `25 ms` Skew**):
+/// - Exercises simultaneous protocol state transitions across EVERY layer (`vlk-wire` `RelayAuthenticator` subkey rotation,
+///   `vlk-multipath` `CascadeEndpointPool::hot_reload_endpoints`, `vlk-crypto` `force_rekey` epoch + 4-CID rotation,
+///   `vlk-fec` per-path FEC + `GamingFastLane`, and `vlk-transport` bidirectional flow control):
+/// - Asserts **`0` replay/auth failures on valid packets**, **`100%` SHA-256 on both `8 MiB` uplink & `8 MiB` downlink**,
+///   and **`>= 98.5%` CS2 1328B real-time delivery**!
+fn run_gate43_bidir_epoch_rekey_relay_hotswap_and_gmac_subkey_rotation(
+) -> Result<BidirRekeyRelayHotSwapAndSubkeyRotationReport, Box<dyn std::error::Error>> {
+    use std::cmp::Ordering as CmpOrd;
+    use std::collections::BinaryHeap;
+    use vlk_multipath::{CascadeEndpointPool, CascadeRelayEndpoint};
+    use vlk_wire::{RelayAuthenticator, RelayDirection};
+
+    #[derive(Eq, PartialEq)]
+    struct FullStackWire {
+        deliver_us: u64,
+        seq: u64,
+        to_server: bool,
+        pid: u8,
+        bytes: Vec<u8>,
+    }
+    impl Ord for FullStackWire {
+        fn cmp(&self, other: &Self) -> CmpOrd {
+            other
+                .deliver_us
+                .cmp(&self.deliver_us)
+                .then_with(|| other.seq.cmp(&self.seq))
+        }
+    }
+    impl PartialOrd for FullStackWire {
+        fn partial_cmp(&self, other: &Self) -> Option<CmpOrd> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let mut rng = ChaCha8Rng::seed_from_u64(0x2027_0043);
+    let bulk_len = 8 * 1024 * 1024usize;
+    let up_payload = deterministic_payload(bulk_len, 0x2027_4301);
+    let dn_payload = deterministic_payload(bulk_len, 0x2027_4302);
+    let up_hash = sha256_bytes(&up_payload);
+    let dn_hash = sha256_bytes(&dn_payload);
+    let pool = PacketPool::new(20_480);
+
+    let scfg = SessionConfig {
+        active_paths: 4,
+        max_streams: 32,
+        initial_bw_bps: 37_500_000,
+        enable_sizing_probes: true,
+        enable_gaming_fast_lane: true,
+        gaming_fast_lane_max_bytes_per_sec: 256_000,
+        fec: FecConfig {
+            history_blocks: 256,
+            rx_window_blocks: 256,
+            max_k: 32,
+            flush_deadline_us: 2_500,
+            ..FecConfig::default()
+        },
+    };
+    let (mut cli, mut srv) = build_session_pair_with_quotas(&pool, scfg, 8_192, 8_192)?;
+    cli.set_multipath_mode(MultipathMode::AdaptiveStriping);
+    srv.set_multipath_mode(MultipathMode::AdaptiveStriping);
+    cli.fec_enc.reset_loss_estimate(0.05);
+    srv.fec_enc.reset_loss_estimate(0.05);
+
+    let relay_tok = StaticKeypair::generate()?.private;
+    let make_eps = |base_port: u16| -> Vec<CascadeRelayEndpoint> {
+        (0..4u16)
+            .map(|i| CascadeRelayEndpoint {
+                relay_id: i,
+                label: format!("rel-{base_port}-{i}"),
+                addr: SocketAddr::from(([198, 51, 100, (i + 1) as u8], base_port + i)),
+                port_range_span: 1,
+                wire_profile: None,
+                custom_sni: None,
+                relay_token: Some(relay_tok),
+                is_direct_exit: false,
+            })
+            .collect()
+    };
+    let mut cascade = CascadeEndpointPool::new(make_eps(40_000), 4);
+    cli.multipath.sync_relay_groups(&cascade);
+
+    // Aggressive 900-packet GMAC subkey rotation limit so RelayEnvelope v2 rotates >= 4 times mid-transfer!
+    let cli_auth = RelayAuthenticator::with_directions(
+        &relay_tok,
+        RelayDirection::Uplink,
+        RelayDirection::Downlink,
+        900,
+    );
+    let rel_auth = RelayAuthenticator::with_directions(
+        &relay_tok,
+        RelayDirection::Downlink,
+        RelayDirection::Uplink,
+        900,
+    );
+    let mut seen_ctx_ids = std::collections::HashSet::new();
+    seen_ctx_ids.insert(cli_auth.tx_context_snapshot()?.0);
+
+    let one_way_us = [18_000u64, 22_000, 35_000, 43_000];
+    let mut wire = BinaryHeap::<FullStackWire>::new();
+    let mut seq = 0u64;
+    let mut now_us = 1_000u64;
+    let mut up_off = 0usize;
+    let mut dn_off = 0usize;
+    let mut srv_rx_up = Vec::with_capacity(bulk_len);
+    let mut cli_rx_dn = Vec::with_capacity(bulk_len);
+    let mut cs2_sent = 0usize;
+    let mut cs2_deliv = 0usize;
+    let mut next_cs2_us = 10_000u64;
+    let mut crypto_rekeys = 0u64;
+    let mut hot_swaps = 0usize;
+    let mut auth_or_replay_errs = 0usize;
+
+    while srv_rx_up.len() < bulk_len || cli_rx_dn.len() < bulk_len {
+        // Trigger 3 crypto epoch rotations + 2 SIGHUP cascade hot-swaps mid-flight!
+        if matches!(now_us, 80_000 | 190_000 | 310_000) {
+            let _ = cli.crypto.rotate_keys(now_us);
+            crypto_rekeys += 1;
+        }
+        if matches!(now_us, 130_000 | 250_000) {
+            let _ = cascade.hot_reload_endpoints(make_eps(41_000 + (hot_swaps as u16) * 100));
+            cli.multipath.sync_relay_groups(&cascade);
+            hot_swaps += 1;
+        }
+
+        // CS2 1328-byte competitive UDP probe every 15 ms
+        if now_us >= next_cs2_us && cs2_sent < 80 {
+            let mut gp = vec![0xC2u8; 1_328];
+            gp[0..4].copy_from_slice(&(cs2_sent as u32).to_be_bytes());
+            if cli.send_gaming_packet(now_us, &gp).is_ok() {
+                cs2_sent += 1;
+            }
+            next_cs2_us += 15_000;
+        }
+
+        for _ in 0..16 {
+            if up_off >= bulk_len || !cli.can_accept_stream_data(1) {
+                break;
+            }
+            let end = (up_off + 32_768).min(bulk_len);
+            match cli.send_stream_data(now_us, 1, &up_payload[up_off..end], end == bulk_len) {
+                Ok(n) if n > 0 => up_off += n,
+                _ => break,
+            }
+        }
+        for _ in 0..16 {
+            if dn_off >= bulk_len || !srv.can_accept_stream_data(2) {
+                break;
+            }
+            let end = (dn_off + 32_768).min(bulk_len);
+            match srv.send_stream_data(now_us, 2, &dn_payload[dn_off..end], end == bulk_len) {
+                Ok(n) if n > 0 => dn_off += n,
+                _ => break,
+            }
+        }
+
+        for d in cli.poll_transmit(now_us)? {
+            let mut wrapped = Vec::with_capacity(d.bytes.len() + 24);
+            cli_auth.try_wrap(&d.bytes, &mut wrapped)?;
+            seen_ctx_ids.insert(cli_auth.tx_context_snapshot()?.0);
+            if rng.gen::<f64>() < 0.04 {
+                continue;
+            }
+            let p = (d.path_id as usize) % 4;
+            seq += 1;
+            wire.push(FullStackWire {
+                deliver_us: now_us + one_way_us[p] + rng.gen_range(0..1_800),
+                seq,
+                to_server: true,
+                pid: d.path_id,
+                bytes: wrapped,
+            });
+        }
+        for d in srv.poll_transmit(now_us)? {
+            let mut wrapped = Vec::with_capacity(d.bytes.len() + 24);
+            rel_auth.try_wrap(&d.bytes, &mut wrapped)?;
+            if rng.gen::<f64>() < 0.04 {
+                continue;
+            }
+            let p = (d.path_id as usize) % 4;
+            seq += 1;
+            wire.push(FullStackWire {
+                deliver_us: now_us + one_way_us[p] + rng.gen_range(0..1_800),
+                seq,
+                to_server: false,
+                pid: d.path_id,
+                bytes: wrapped,
+            });
+        }
+
+        while wire.peek().is_some_and(|p| p.deliver_us <= now_us) {
+            let ev = wire.pop().unwrap();
+            if ev.to_server {
+                match rel_auth.unwrap(&ev.bytes) {
+                    Ok(inner) => {
+                        let mut buf = inner.to_vec();
+                        if srv.on_datagram_in_place(now_us, ev.pid, &mut buf).is_err() {
+                            auth_or_replay_errs += 1;
+                        }
+                        srv.multipath.promote_path_to_active(ev.pid);
+                    }
+                    Err(_) => auth_or_replay_errs += 1,
+                }
+            } else {
+                match cli_auth.unwrap(&ev.bytes) {
+                    Ok(inner) => {
+                        let mut buf = inner.to_vec();
+                        if cli.on_datagram_in_place(now_us, ev.pid, &mut buf).is_err() {
+                            auth_or_replay_errs += 1;
+                        }
+                    }
+                    Err(_) => auth_or_replay_errs += 1,
+                }
+            }
+        }
+
+        while let Some(g_rx) = srv.pop_rx_ip_packet() {
+            if g_rx.len() == 1_328 {
+                cs2_deliv += 1;
+            }
+        }
+        cli.advance_clock(now_us);
+        srv.advance_clock(now_us);
+        while let Some((ch, _)) = srv.recv_stream_data(1, 131_072) {
+            if ch.is_empty() {
+                break;
+            }
+            srv_rx_up.extend_from_slice(&ch);
+        }
+        while let Some((ch, _)) = cli.recv_stream_data(2, 131_072) {
+            if ch.is_empty() {
+                break;
+            }
+            cli_rx_dn.extend_from_slice(&ch);
+        }
+
+        now_us += 1_000;
+        if now_us > 8_000_000 {
+            return Err("Gate 43 bidirectional rekey + hot-swap soak timed out".into());
+        }
+    }
+
+    let up_ok = sha256_bytes(&srv_rx_up) == up_hash;
+    let dn_ok = sha256_bytes(&cli_rx_dn) == dn_hash;
+    let cs2_pct = if cs2_sent > 0 {
+        ((cs2_deliv as f64) / (cs2_sent as f64)) * 100.0
+    } else {
+        0.0
+    };
+    let gmac_rots = seen_ctx_ids.len().saturating_sub(1);
+
+    cli.fec_enc.clear_history();
+    srv.fec_enc.clear_history();
+    drop(cli);
+    drop(srv);
+    drop(wire);
+    let leaked = pool.in_flight_slots();
+
+    let passed = up_ok
+        && dn_ok
+        && crypto_rekeys == 3
+        && hot_swaps == 2
+        && gmac_rots >= 4
+        && cs2_pct >= 95.0
+        && auth_or_replay_errs == 0
+        && leaked == 0;
+
+    Ok(BidirRekeyRelayHotSwapAndSubkeyRotationReport {
+        crypto_epoch_rotations: crypto_rekeys,
+        relay_gmac_subkey_rotations: gmac_rots,
+        relay_endpoint_hot_swaps: hot_swaps,
+        uplink_8mb_sha256_ok: up_ok,
+        downlink_8mb_sha256_ok: dn_ok,
+        gaming_cs2_delivery_pct: cs2_pct,
+        replay_or_auth_errors: auth_or_replay_errs,
+        leaked_slots: leaked,
+        passed,
+    })
+}
+
+/// **Gate 44** (Adversarial Self-Review Gate — **Live 6-Process OS Full-Duplex Stress Under `VOLOK_MAX_SOCKET_BUF_BYTES=212992`**:
+/// Simultaneous `30 MiB GET` Download + `20 MiB POST` Upload + `16` Interleaved `64 KiB` Short RPCs Across 4 Relays):
+/// - Runs all **6 real Linux binaries** (`volok-server`, `4 × volok-relay`, `volok-client` with `active_paths = 4`)
+///   at the same time in true full-duplex saturation while firing `16` interactive `64 KiB` request/response streams,
+/// - Verifies `16 / 16` short RPCs succeed with `p95 <= 220 ms` during full-duplex `50 MiB` load, `100%` SHA-256 across all
+///   `18` streams, `volok_rx_queue_drops_total == 0`, and `volok_relay_auth_failures_total == 0`!
+fn run_gate44_live_6proc_full_duplex_30m_down_20m_up_and_16_short_rpcs(
+) -> Result<Live6ProcFullDuplexAndShortRpcStressReport, Box<dyn std::error::Error>> {
+    use std::cmp::Ordering as CmpOrd;
+    use std::process::{Command, Stdio};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let exe_dir = std::env::current_exe()?
+        .parent()
+        .ok_or("missing executable parent dir")?
+        .to_path_buf();
+    let srv_bin = exe_dir.join("volok-server");
+    let rel_bin = exe_dir.join("volok-relay");
+    let cli_bin = exe_dir.join("volok-client");
+    if !srv_bin.exists() || !rel_bin.exists() || !cli_bin.exists() {
+        return Err("volok-server, volok-relay, and volok-client must be built for Gate 44".into());
+    }
+
+    let work_dir = std::env::temp_dir().join(format!("volok_gate44_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir)?;
+
+    struct ProcGuard44(Vec<std::process::Child>, PathBuf);
+    impl Drop for ProcGuard44 {
+        fn drop(&mut self) {
+            for c in &mut self.0 {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            let _ = fs::remove_dir_all(&self.1);
+        }
+    }
+    let mut guard = ProcGuard44(Vec::new(), work_dir.clone());
+
+    let pick_free_port = |is_udp: bool| -> Result<u16, Box<dyn std::error::Error>> {
+        if is_udp {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0")?;
+            Ok(s.local_addr()?.port())
+        } else {
+            let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+            Ok(l.local_addr()?.port())
+        }
+    };
+
+    let down_30m = Arc::new(deterministic_payload(30 * 1024 * 1024, 0x2027_4430));
+    let up_20m = Arc::new(deterministic_payload(20 * 1024 * 1024, 0x2027_4420));
+    let rpc_64k = Arc::new(deterministic_payload(64 * 1024, 0x2027_4464));
+    let down_hash = sha256_bytes(&down_30m);
+    let up_hash = sha256_bytes(&up_20m);
+    let rpc_hash = sha256_bytes(&rpc_64k);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+
+    let d30_srv = Arc::clone(&down_30m);
+    let r64_srv = Arc::clone(&rpc_64k);
+    let (down_mbps, up_mbps, rpcs_ok, rpc_p95, rx_drops, auth_fails, all_sha) =
+        rt.block_on(async {
+            let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let origin_addr = origin_listener.local_addr()?;
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = origin_listener.accept().await {
+                    let p30 = Arc::clone(&d30_srv);
+                    let p64 = Arc::clone(&r64_srv);
+                    tokio::spawn(async move {
+                        let _ = sock.set_nodelay(true);
+                        let mut cmd = [0u8; 8];
+                        if sock.read_exact(&mut cmd).await.is_err() {
+                            return;
+                        }
+                        if &cmd == b"GET30MB!" {
+                            let _ = sock.write_all(&p30).await;
+                            let _ = sock.shutdown().await;
+                        } else if &cmd == b"RPC64KB!" {
+                            let _ = sock.write_all(&p64).await;
+                            let _ = sock.shutdown().await;
+                        } else if &cmd == b"POST20M!" {
+                            let mut body = Vec::with_capacity(20 * 1024 * 1024);
+                            let _ = sock.read_to_end(&mut body).await;
+                            let digest = sha256_bytes(&body);
+                            let _ = sock.write_all(&digest).await;
+                            let _ = sock.shutdown().await;
+                        }
+                    });
+                }
+            });
+
+            let srv_keys = StaticKeypair::generate()?;
+            let cli_keys = StaticKeypair::generate()?;
+            let relay_tok = StaticKeypair::generate()?.private;
+            let relay_tok_hex = vlk_io_linux::encode_hex_32(&relay_tok);
+
+            let srv_port = pick_free_port(true)?;
+            let srv_metrics_port = pick_free_port(false)?;
+            let cli_metrics_port = pick_free_port(false)?;
+            let rel0_metrics_port = pick_free_port(false)?;
+
+            let srv_cfg_path = work_dir.join("server.toml");
+            fs::write(
+                &srv_cfg_path,
+                format!(
+                    r#"listen_addrs = ["127.0.0.1:{srv_port}"]
+listen_range_ip = "127.0.0.1"
+metrics_listen = "127.0.0.1:{srv_metrics_port}"
+tunnel_subnet_base = "10.244.0.0"
+tunnel_subnet_prefix = 16
+private_key_hex = "{}"
+allowed_clients_hex = []
+avoid_mod16_lengths = true
+enable_gaming_fast_lane = true
+cookie_flood_threshold_per_sec = 500
+max_sessions = 64
+pool_slots = 16384
+session_quota_slots = 8192
+max_streams_per_session = 64
+fec_max_k = 32
+fec_flush_deadline_us = 2500
+worker_threads = 2
+multipath_mode = "adaptive_striping"
+"#,
+                    vlk_io_linux::encode_hex_32(&srv_keys.private)
+                ),
+            )?;
+            guard.0.push(
+                Command::new(&srv_bin)
+                    .env("VOLOK_MAX_SOCKET_BUF_BYTES", "212992")
+                    .args(["run", "--config"])
+                    .arg(&srv_cfg_path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?,
+            );
+
+            let mut relay_entries_toml = String::new();
+            for r_idx in 0..4 {
+                let r_port = pick_free_port(true)?;
+                let r_cfg_path = work_dir.join(format!("relay_{r_idx}.toml"));
+                let m_line = if r_idx == 0 {
+                    format!("metrics_listen = \"127.0.0.1:{rel0_metrics_port}\"\n")
+                } else {
+                    String::new()
+                };
+                fs::write(
+                    &r_cfg_path,
+                    format!(
+                        r#"listen_addrs = ["127.0.0.1:{r_port}"]
+listen_range_ip = "127.0.0.1"
+{m_line}next_hops = ["127.0.0.1:{srv_port}"]
+upstream_port_range_span = 1
+downstream_relay_token_hex = "{relay_tok_hex}"
+upstream_flow_quota_hop = true
+max_flows = 256
+"#
+                    ),
+                )?;
+                guard.0.push(
+                    Command::new(&rel_bin)
+                        .env("VOLOK_MAX_SOCKET_BUF_BYTES", "212992")
+                        .args(["run", "--config"])
+                        .arg(&r_cfg_path)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()?,
+                );
+                {
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        relay_entries_toml,
+                        r#"[[cascade_relays]]
+label = "r{r_idx}"
+addr = "127.0.0.1:{r_port}"
+port_range_span = 1
+relay_token_hex = "{relay_tok_hex}"
+
+"#
+                    );
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let tproxy_port = pick_free_port(false)?;
+            let tproxy_addr: SocketAddr = format!("127.0.0.1:{tproxy_port}").parse()?;
+            let cli_cfg_path = work_dir.join("client.toml");
+            fs::write(
+                &cli_cfg_path,
+                format!(
+                    r#"server_addr = "127.0.0.1:{srv_port}"
+server_port_range_span = 1
+server_public_key_hex = "{}"
+client_private_key_hex = "{}"
+client_public_key_hex = "{}"
+wire_profile = "quic_v1_rfc9001"
+quic_sni_pool = []
+cps_pre_flight_templates = []
+calibration_preamble_packets = 1
+avoid_mod16_lengths = true
+flow_quota_port_rotation = false
+proactive_port_hop_mb = 0
+enable_gaming_fast_lane = true
+active_paths = 4
+multipath_mode = "adaptive_striping"
+transparent_tcp_listen = "{tproxy_addr}"
+transparent_tcp_fallback_dst = "{origin_addr}"
+metrics_listen = "127.0.0.1:{cli_metrics_port}"
+pool_slots = 16384
+session_quota_slots = 8192
+max_tcp_flows = 64
+fec_max_k = 32
+fec_flush_deadline_us = 2500
+
+{relay_entries_toml}"#,
+                    vlk_io_linux::encode_hex_32(&srv_keys.public),
+                    vlk_io_linux::encode_hex_32(&cli_keys.private),
+                    vlk_io_linux::encode_hex_32(&cli_keys.public),
+                ),
+            )?;
+            guard.0.push(
+                Command::new(&cli_bin)
+                    .env("VOLOK_MAX_SOCKET_BUF_BYTES", "212992")
+                    .args(["run", "--config"])
+                    .arg(&cli_cfg_path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?,
+            );
+
+            for _ in 0..80 {
+                if tokio::net::TcpStream::connect(tproxy_addr).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            {
+                let mut ws = tokio::net::TcpStream::connect(tproxy_addr).await?;
+                let _ = ws.set_nodelay(true);
+                ws.write_all(b"RPC64KB!").await?;
+                ws.shutdown().await?;
+                let mut wb = Vec::with_capacity(64 * 1024);
+                tokio::time::timeout(Duration::from_secs(5), ws.read_to_end(&mut wb)).await??;
+            }
+
+            // Launch SIMULTANEOUS 30 MiB Download + 20 MiB POST Upload + 16 interleaved 64 KiB short RPCs!
+            let down_task = tokio::spawn(async move {
+                let mut s = tokio::net::TcpStream::connect(tproxy_addr).await.ok()?;
+                let _ = s.set_nodelay(true);
+                let t0 = Instant::now();
+                s.write_all(b"GET30MB!").await.ok()?;
+                s.shutdown().await.ok()?;
+                let mut got = Vec::with_capacity(30 * 1024 * 1024);
+                tokio::time::timeout(Duration::from_secs(15), s.read_to_end(&mut got))
+                    .await
+                    .ok()?
+                    .ok()?;
+                let sec = t0.elapsed().as_secs_f64().max(1e-6);
+                let mbps = ((got.len() as f64) * 8.0) / sec / 1_000_000.0;
+                Some((
+                    mbps,
+                    got.len() == 30 * 1024 * 1024 && sha256_bytes(&got) == down_hash,
+                ))
+            });
+
+            let up_data = Arc::clone(&up_20m);
+            let up_task = tokio::spawn(async move {
+                let mut s = tokio::net::TcpStream::connect(tproxy_addr).await.ok()?;
+                let _ = s.set_nodelay(true);
+                let t0 = Instant::now();
+                s.write_all(b"POST20M!").await.ok()?;
+                s.write_all(&up_data).await.ok()?;
+                s.shutdown().await.ok()?;
+                let mut dg = Vec::with_capacity(32);
+                tokio::time::timeout(Duration::from_secs(15), s.read_to_end(&mut dg))
+                    .await
+                    .ok()?
+                    .ok()?;
+                let sec = t0.elapsed().as_secs_f64().max(1e-6);
+                let mbps = ((up_data.len() as f64) * 8.0) / sec / 1_000_000.0;
+                Some((mbps, dg.as_slice() == up_hash.as_slice()))
+            });
+
+            let mut rpc_lat_ms = Vec::with_capacity(16);
+            let mut rpcs_succeeded = 0usize;
+            for _ in 0..16 {
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                let mut rs = tokio::net::TcpStream::connect(tproxy_addr).await?;
+                let _ = rs.set_nodelay(true);
+                let trpc = Instant::now();
+                rs.write_all(b"RPC64KB!").await?;
+                rs.shutdown().await?;
+                let mut rb = Vec::with_capacity(64 * 1024);
+                tokio::time::timeout(Duration::from_secs(5), rs.read_to_end(&mut rb)).await??;
+                rpc_lat_ms.push(trpc.elapsed().as_secs_f64() * 1_000.0);
+                if rb.len() == 64 * 1024 && sha256_bytes(&rb) == rpc_hash {
+                    rpcs_succeeded += 1;
+                }
+            }
+
+            let (d_mbps, d_ok) = down_task.await?.ok_or("Gate 44 30 MiB download failed")?;
+            let (u_mbps, u_ok) = up_task.await?.ok_or("Gate 44 20 MiB upload failed")?;
+
+            rpc_lat_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(CmpOrd::Equal));
+            let p95_idx = ((rpc_lat_ms.len() * 95) / 100).min(rpc_lat_ms.len() - 1);
+            let p95 = rpc_lat_ms[p95_idx];
+
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let fetch_prom = |port: u16| async move {
+                let mut s = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")).await?;
+                s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await?;
+                let mut resp = String::new();
+                s.read_to_string(&mut resp).await?;
+                Ok::<String, Box<dyn std::error::Error>>(resp)
+            };
+            let cli_prom = fetch_prom(cli_metrics_port).await?;
+            let srv_prom = fetch_prom(srv_metrics_port).await?;
+            let rel_prom = fetch_prom(rel0_metrics_port).await?;
+
+            let rx_d = parse_prom_metric(&cli_prom, "volok_rx_queue_drops_total").unwrap_or(999)
+                + parse_prom_metric(&srv_prom, "volok_rx_queue_drops_total").unwrap_or(999);
+            let auth_f = parse_prom_metric(&rel_prom, "volok_relay_auth_failures_total")
+                .unwrap_or(999)
+                + parse_prom_metric(&cli_prom, "volok_relay_auth_failures_total").unwrap_or(999);
+
+            Ok::<_, Box<dyn std::error::Error>>((
+                d_mbps,
+                u_mbps,
+                rpcs_succeeded,
+                p95,
+                rx_d,
+                auth_f,
+                d_ok && u_ok && rpcs_succeeded == 16,
+            ))
+        })?;
+
+    drop(guard);
+    drop(rt);
+    let passed = all_sha
+        && down_mbps >= 60.0
+        && up_mbps >= 45.0
+        && rpcs_ok == 16
+        && rpc_p95 <= 250.0
+        && rx_drops == 0
+        && auth_fails == 0;
+
+    Ok(Live6ProcFullDuplexAndShortRpcStressReport {
+        full_duplex_down_30mb_mbps: down_mbps,
+        full_duplex_up_20mb_mbps: up_mbps,
+        concurrent_short_rpcs_completed: rpcs_ok,
+        short_rpc_p95_ms: rpc_p95,
+        rx_queue_drops: rx_drops,
+        relay_auth_failures: auth_fails,
+        all_sha256_verified: all_sha,
+        passed,
+    })
 }

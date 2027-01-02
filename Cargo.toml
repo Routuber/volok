@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 license = "Apache-2.0"
 homepage = "https://routuber.org"
@@ -103,4 +103,9 @@ panic = "abort"
 [profile.openwrt]
 inherits = "release"
 opt-level = "z"
+lto = "fat"
+
+[profile.mt7981]
+inherits = "release"
+opt-level = 3
 lto = "fat"

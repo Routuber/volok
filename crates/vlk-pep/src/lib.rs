@@ -191,6 +191,13 @@ impl SplitTcpProxy {
         }
         let version = pkt[0] >> 4;
         if version == 4 {
+            // Drop non-routable IPv4 multicast (224.0.0.0/4), broadcast, and link-local (169.254.0.0/16) OS noise
+            if (pkt[16] & 0xF0) == 0xE0
+                || pkt[16..20] == [255, 255, 255, 255]
+                || (pkt[16] == 169 && pkt[17] == 254)
+            {
+                return Ok(());
+            }
             let ihl = ((pkt[0] & 0x0F) as usize) * 4;
             let proto = pkt[9];
             if proto == 6 && pkt.len() >= ihl + 20 {
@@ -214,30 +221,42 @@ impl SplitTcpProxy {
                 self.device.rx_from_tun.push_back(pkt.to_vec());
                 return Ok(());
             }
-        } else if version == 6 && pkt.len() >= 60 {
-            let next_hdr = pkt[6];
-            if next_hdr == 6 {
-                let tcp_hdr = &pkt[40..];
-                let flags = tcp_hdr[13];
-                if (flags & 0x12) == 0x02 {
-                    let mut v6_oct = [0u8; 16];
-                    v6_oct.copy_from_slice(&pkt[24..40]);
-                    let dst_ip = IpAddress::Ipv6(Ipv6Address::from_octets(v6_oct));
-                    let dst_port = u16::from_be_bytes([tcp_hdr[2], tcp_hdr[3]]);
-                    self.reap_closed_flows();
-
-                    if self.flows.len() >= self.cfg.max_tcp_flows {
-                        if let Some(rst6) = synthesize_ipv6_tcp_rst(pkt) {
-                            self.device.tx_to_tun.push_back(rst6);
-                            self.total_syn_rejected_rst += 1;
-                        }
-                        return Ok(());
-                    }
-                    self.spawn_split_tcp_listener(dst_ip, dst_port, true);
-                }
-                self.device.rx_from_tun.push_back(pkt.to_vec());
+        } else if version == 6 && pkt.len() >= 40 {
+            // Drop OS link-local/multicast chatter (ICMPv6 Router Solicitation ff02::2, MLDv2 ff02::16, DAD ::, fe80::/10)
+            if pkt[24] == 0xFF
+                || (pkt[24] == 0xFE && (pkt[25] & 0xC0) == 0x80)
+                || (pkt[8] == 0xFE && (pkt[9] & 0xC0) == 0x80)
+                || pkt[8..24] == [0u8; 16]
+            {
                 return Ok(());
             }
+            if pkt.len() >= 60 {
+                let next_hdr = pkt[6];
+                if next_hdr == 6 {
+                    let tcp_hdr = &pkt[40..];
+                    let flags = tcp_hdr[13];
+                    if (flags & 0x12) == 0x02 {
+                        let mut v6_oct = [0u8; 16];
+                        v6_oct.copy_from_slice(&pkt[24..40]);
+                        let dst_ip = IpAddress::Ipv6(Ipv6Address::from_octets(v6_oct));
+                        let dst_port = u16::from_be_bytes([tcp_hdr[2], tcp_hdr[3]]);
+                        self.reap_closed_flows();
+
+                        if self.flows.len() >= self.cfg.max_tcp_flows {
+                            if let Some(rst6) = synthesize_ipv6_tcp_rst(pkt) {
+                                self.device.tx_to_tun.push_back(rst6);
+                                self.total_syn_rejected_rst += 1;
+                            }
+                            return Ok(());
+                        }
+                        self.spawn_split_tcp_listener(dst_ip, dst_port, true);
+                    }
+                    self.device.rx_from_tun.push_back(pkt.to_vec());
+                    return Ok(());
+                }
+            }
+        } else if version != 4 {
+            return Ok(());
         }
 
         let _ = session.send_ip_packet(now_us, pkt);
@@ -392,7 +411,7 @@ impl SplitTcpProxy {
                 }
 
                 let sock = self.sockets.get_mut::<tcp::Socket<'_>>(flow.handle);
-                while sock.can_recv() && !session.is_backpressured() {
+                while sock.can_recv() && session.can_accept_stream_data(stream_id) {
                     let peeked = match sock.peek(scratch.len()) {
                         Ok(contig) if !contig.is_empty() => {
                             let n = contig.len().min(scratch.len());
@@ -817,6 +836,72 @@ mod tests {
         assert!(
             data_segs >= 5,
             "expected full 8192B window (>= 5 segments) drained in 1 step, got {data_segs}"
+        );
+    }
+
+    #[test]
+    fn ingest_tun_packet_drops_ipv6_router_solicitation_mld_and_ipv4_multicast_noise() {
+        let pool = PacketPool::new(256);
+        let quota = SessionQuota::new(256);
+        let srv_keys = StaticKeypair::generate().unwrap();
+        let cli_keys = StaticKeypair::generate().unwrap();
+        let (chs, init_pkt) =
+            ClientHandshake::start(&cli_keys, &srv_keys.public, CipherKind::optimal_for_host())
+                .unwrap();
+        let (_, _, resp_pkt) = server_accept_handshake(&srv_keys, &init_pkt, None, 1, 200).unwrap();
+        let cli_c = chs.finish(&resp_pkt, 1, 300).unwrap();
+        let mut session = TransportSession::new(
+            SessionConfig {
+                enable_sizing_probes: false,
+                ..SessionConfig::default()
+            },
+            pool,
+            quota,
+            cli_c,
+        );
+        let mut pep = SplitTcpProxy::new(PepConfig::default(), 0x2027_5300);
+
+        // 1) IPv6 ICMPv6 Router Solicitation: fe80::1 -> ff02::2
+        let mut icmp6_rs = vec![0u8; 56];
+        icmp6_rs[0] = 0x60;
+        icmp6_rs[6] = 58; // ICMPv6
+        icmp6_rs[7] = 255;
+        icmp6_rs[8] = 0xfe;
+        icmp6_rs[9] = 0x80;
+        icmp6_rs[23] = 1;
+        icmp6_rs[24] = 0xff;
+        icmp6_rs[25] = 0x02;
+        icmp6_rs[39] = 2;
+
+        // 2) IPv6 MLDv2 Report: :: -> ff02::16
+        let mut mld6 = vec![0u8; 76];
+        mld6[0] = 0x60;
+        mld6[6] = 0; // Hop-by-Hop
+        mld6[24] = 0xff;
+        mld6[25] = 0x02;
+        mld6[39] = 0x16;
+
+        // 3) IPv4 mDNS multicast: 10.200.0.2 -> 224.0.0.251
+        let mut mdns4 = vec![0u8; 48];
+        mdns4[0] = 0x45;
+        mdns4[9] = 17;
+        mdns4[12..16].copy_from_slice(&[10, 200, 0, 2]);
+        mdns4[16..20].copy_from_slice(&[224, 0, 0, 251]);
+
+        // 4) IPv4 limited broadcast: 10.200.0.2 -> 255.255.255.255
+        let mut bcast4 = mdns4.clone();
+        bcast4[16..20].copy_from_slice(&[255, 255, 255, 255]);
+
+        for (idx, noisy) in [icmp6_rs, mld6, mdns4, bcast4].iter().enumerate() {
+            pep.ingest_tun_packet(10_000 + (idx as u64) * 1_000, noisy, &mut session)
+                .unwrap();
+        }
+        pep.step(20_000, &mut session).unwrap();
+        let out = session.poll_transmit(25_000).unwrap();
+        assert!(
+            out.is_empty() && session.tx_goodput_bytes == 0,
+            "OS multicast/link-local TUN chatter must produce 0 tunnel datagrams, got {}",
+            out.len()
         );
     }
 }

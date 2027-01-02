@@ -420,6 +420,32 @@ impl BatchUdpSocket {
     /// falling back gracefully to standard `SO_RCVBUF` / `SO_SNDBUF` when unprivileged.
     pub fn configure_socket_buffers(&self, socket_buf_bytes: usize) {
         let fd = self.inner.as_raw_fd();
+        let forced_cap = std::env::var("VOLOK_MAX_SOCKET_BUF_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        if let Some(cap) = forced_cap {
+            // Emulate `/proc/sys/net/core/rmem_max = cap` (`setsockopt(SO_RCVBUF, cap)` -> kernel `sk_rcvbuf = 2 * cap`,
+            // intentionally bypassing `SO_RCVBUFFORCE` even on privileged/7.5MB-rmem_max hosts!).
+            let req = cap.clamp(32_768, 8_388_608) as libc::c_int;
+            // SAFETY: `fd` is a valid live UDP descriptor owned by `self.inner`, and `req` is an aligned `c_int`.
+            unsafe {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&raw const req).cast::<libc::c_void>(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&raw const req).cast::<libc::c_void>(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+            return;
+        }
         let requested = socket_buf_bytes.clamp(262_144, 16_777_216) as libc::c_int;
         // SAFETY: `fd` is a valid live UDP descriptor owned by `self.inner`, and `requested`
         // points to a properly aligned stack `c_int` of size `sizeof::<c_int>()`.
